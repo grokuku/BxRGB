@@ -51,6 +51,14 @@ class LedCanvas {
     // Décalage de centrage horizontal (mis à jour au render)
     this._centeringOffset = 0;
 
+    // Géométrie de la grille en mode matrice (mis à jour par _renderMatrix)
+    this._matrixGeom = null;
+
+    // Seam de test/diagnostic : le canvas expose son instance (le harnais
+    // E2E clique sur une LED à partir de la géométrie réelle, pas d'une
+    // formule recopiée).
+    this.canvas.__ledCanvas = this;
+
     // Forcer la taille CSS du canvas (évite les overrides CSS type width:100%!important)
     this.canvas.style.setProperty('width', '100%', 'important');
     this.canvas.style.setProperty('height', 'auto', 'important');
@@ -115,7 +123,11 @@ class LedCanvas {
   _getLedPosition(stickIdx, visualIdx) {
     const offX = this._centeringOffset || 0;
     if (this.orientation === 'vertical') {
-      const x = this.PADDING + offX + stickIdx * (this.LED_SIZE + this.LED_GAP * 2 + 16);
+      // + LED_GAP : les LEDs sont dessinées DANS la colonne du stick
+      // (lx = x + LED_GAP dans _renderVertical) — le hit-test doit viser
+      // exactement le même rectangle (sinon bord gauche = mauvaise LED).
+      const x = this.PADDING + offX + this.LED_GAP
+              + stickIdx * (this.LED_SIZE + this.LED_GAP * 2 + 16);
       const y = this.PADDING + this.STICK_LABEL_HEIGHT + 8 + visualIdx * (this.LED_SIZE + this.LED_GAP);
       return { x, y };
     } else {
@@ -146,9 +158,15 @@ class LedCanvas {
    * Trouve quelle LED est à la position (x, y) du canvas.
    * Parcourt les positions visuelles (0=en haut → 7=en bas)
    * et applique flipVertical pour mapper à l'index logique.
+   * En mode matrice : grille row/col → (sticks[row].id, col).
    */
   _hitTest(x, y, sticks) {
-    const flip = this.flipVertical !== false;
+    if (this.orientation === 'matrix') {
+      return this._hitTestMatrix(x, y, sticks);
+    }
+    // Le flip vertical n'existe qu'en mode vertical : en mode horizontal
+    // l'index logique est déjà l'index affiché (LED 0 = gauche).
+    const flip = this.orientation === 'vertical' && this.flipVertical !== false;
     for (let si = 0; si < sticks.length; si++) {
       const stick = sticks[si];
       for (let vi = 0; vi < stick.num_leds; vi++) {
@@ -167,67 +185,97 @@ class LedCanvas {
     return null;
   }
 
-  /** @private */
-  _onMouseMove(event) {
-    // Pas de hover/survol en mode matrice
-    if (this.orientation === 'matrix') {
-      this.hovered = null;
-      return;
-    }
-    console.log('event.offsetX/Y:', event.offsetX, event.offsetY);
-    console.log('event.clientX/Y:', event.clientX, event.clientY);
-    console.log('canvas attr size :', this.canvas.width, this.canvas.height);
-    console.log('canvas style    :', this.canvas.style.width, this.canvas.style.height);
-    console.log('devicePixelRatio:', window.devicePixelRatio);
+  /**
+   * Hit-test du mode matrice : grille de 4 lignes (sticks) × 8 colonnes
+   * (LEDs). Retourne { stick_idx: row, led_idx: col, stick_id }.
+   * @private
+   */
+  _hitTestMatrix(x, y, sticks) {
+    const geom = this._matrixGeom;
+    if (!geom) return null;
+    const step = geom.ledSize + geom.gap;
+    const col = Math.floor((x - geom.offsetX) / step);
+    const row = Math.floor((y - geom.offsetY) / step);
+    if (col < 0 || col >= geom.cols || row < 0 || row >= geom.rows) return null;
+    // Rejette la marge (gap) entre deux cellules.
+    const cellX = geom.offsetX + col * step;
+    const cellY = geom.offsetY + row * step;
+    if (x > cellX + geom.ledSize || y > cellY + geom.ledSize) return null;
+    const stick = sticks[row];
+    if (!stick) return null;
+    if (col >= stick.num_leds) return null;
+    return { stick_idx: row, led_idx: col, stick_id: stick.id };
+  }
 
-    // ── Conversion robuste clientX → coordonnées de dessin ──
+  /**
+   * Rectangle (coordonnées de dessin) d'une cellule en mode matrice.
+   * Utilisé par le hit-test et par le harnais E2E (clic simulé).
+   * @returns {{x:number,y:number,w:number,h:number}|null}
+   */
+  getMatrixCellRect(row, col) {
+    const geom = this._matrixGeom;
+    if (!geom) return null;
+    const step = geom.ledSize + geom.gap;
+    return {
+      x: geom.offsetX + col * step,
+      y: geom.offsetY + row * step,
+      w: geom.ledSize,
+      h: geom.ledSize,
+    };
+  }
+
+  /**
+   * Convertit un événement souris (clientX/Y) en coordonnées de DESSIN
+   * (repère logique du canvas, avant le scale devicePixelRatio).
+   * @private
+   */
+  _eventToDraw(event) {
     const rect = this.canvas.getBoundingClientRect();
     const dpr = window.devicePixelRatio || 1;
-
-    // Position en pixels CSS dans le canvas
-    const cssX = event.clientX - rect.left;
-    const cssY = event.clientY - rect.top;
-
-    // Largeur / hauteur CSS du canvas (d'après le DOM)
-    const cssWidth = rect.width;
-    const cssHeight = rect.height;
-
-    // Largeur / hauteur logique (celle utilisée pour le dessin, avant scale dpr)
+    const cssWidth = rect.width || 1;
+    const cssHeight = rect.height || 1;
     const logicalWidth = this.canvas.width / dpr;
     const logicalHeight = this.canvas.height / dpr;
+    const cssX = event.clientX - rect.left;
+    const cssY = event.clientY - rect.top;
+    return {
+      x: cssX * (logicalWidth / cssWidth),
+      y: cssY * (logicalHeight / cssHeight),
+    };
+  }
 
-    // Facteur de conversion si le CSS a redimensionné le canvas
-    const scaleX = logicalWidth / cssWidth;
-    const scaleY = logicalHeight / cssHeight;
-
-    console.log('rect (CSS px)   :', rect.width, rect.height);
-    console.log('logical (draw)  :', logicalWidth, logicalHeight);
-    console.log('scale           :', scaleX, scaleY);
-    console.log('drawX/Y         :', cssX * scaleX, cssY * scaleY);
-
-    // Coordonnées dans le repère de dessin (logique)
-    const drawX = cssX * scaleX;
-    const drawY = cssY * scaleY;
-
-    // Hit test
-    const hit = this._hitTest(drawX, drawY, this._lastSticks || []);
+  /** @private */
+  _onMouseMove(event) {
+    const { x, y } = this._eventToDraw(event);
+    const hit = this._hitTest(x, y, this._lastSticks || []);
+    const previous = this.hovered;
+    const changed = (!!previous !== !!hit)
+      || (hit && previous && (hit.stick_id !== previous.stick_id
+        || hit.led_idx !== previous.led_idx));
     this.hovered = hit;
-    this.render(this._lastState);
     this.canvas.style.cursor = hit ? 'pointer' : 'default';
+    // On ne re-rend QUE si le survol change : pendant une animation
+    // (30 frames/s côté WS), repeindre à chaque mousemove saccaderait.
+    if (changed) this.render(this._lastState);
   }
 
   /** @private */
   _onMouseLeave() {
+    if (!this.hovered) return;
     this.hovered = null;
     this.render(this._lastState);
   }
 
   /** @private */
   _onClick(e) {
-    // Pas de clic en mode matrice
-    if (this.orientation === 'matrix') return;
-    if (!this.hovered || !this.onLedClick) return;
-    this.onLedClick(this.hovered.stick_id, this.hovered.led_idx);
+    // Le clic est DÉTERMINÉ par la géométrie (pas par le dernier survol) :
+    // un clic sans mousemove préalable (tactile, clic simulé) doit marcher,
+    // y compris en mode matrice.
+    const { x, y } = this._eventToDraw(e);
+    const hit = this._hitTest(x, y, this._lastSticks || []);
+    if (!hit || !this.onLedClick) return;
+    this.hovered = hit;
+    this.onLedClick(hit.stick_id, hit.led_idx);
   }
 
   /**
@@ -252,13 +300,6 @@ class LedCanvas {
     this.canvas.style.setProperty('width', logicalW + 'px', 'important');
     this.canvas.style.setProperty('height', logicalH + 'px', 'important');
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-    // DEBUG render
-    console.log('=== render() DEBUG ===');
-    console.log('logical  :', logicalW, logicalH, '| dpr:', dpr);
-    console.log('attr     :', this.canvas.width, this.canvas.height);
-    console.log('rect     :', this.canvas.getBoundingClientRect().width, this.canvas.getBoundingClientRect().height);
-    console.log('style    :', this.canvas.style.width, this.canvas.style.height);
 
     const ctx = this.ctx;
 
@@ -428,9 +469,15 @@ class LedCanvas {
     const offsetX = (width - totalW) / 2;
     const offsetY = (height - totalH) / 2;
 
+    // Géométrie mémorisée pour le HIT-TEST (clic + survol en mode matrice) :
+    // le mode matrice reste une vue, mais reste SÉLECTIONNABLE.
+    this._matrixGeom = {
+      offsetX, offsetY, ledSize, gap,
+      cols: matrixCols, rows: matrixRows,
+    };
+
     for (let row = 0; row < matrixRows; row++) {
       for (let col = 0; col < matrixCols; col++) {
-        const ledIdx = row * 8 + col;  // Index dans la matrice (0-31)
         const x = offsetX + col * (ledSize + gap);
         const y = offsetY + row * (ledSize + gap);
 
@@ -454,6 +501,20 @@ class LedCanvas {
         this._drawRoundedRect(ctx, x, y, ledSize, ledSize, 4);
         ctx.fill();
         ctx.shadowBlur = 0;
+
+        // Retour visuel de sélection / survol (le clic matrice est actif).
+        const isSelected = !!stick && state.selected &&
+          state.selected.stick_id === stick.id && state.selected.led_idx === col;
+        const isHovered = !!stick && this.hovered &&
+          this.hovered.stick_id === stick.id && this.hovered.led_idx === col;
+        if (isSelected || isHovered) {
+          ctx.lineWidth = isSelected ? 2.5 : 2;
+          ctx.strokeStyle = isSelected
+            ? cssVar('--accent', '#e94560')
+            : cssVar('--text', 'rgba(255,255,255,0.7)');
+          this._drawRoundedRect(ctx, x, y, ledSize, ledSize, 4);
+          ctx.stroke();
+        }
       }
     }
   }

@@ -33,6 +33,7 @@ Si ces libs ne sont pas installées, les fonctions retournent
 proprement un flag `ok: False` sans crasher le serveur.
 """
 
+import logging
 import math
 import os
 import re
@@ -40,6 +41,8 @@ import time
 from datetime import datetime, timedelta
 from datetime import timezone as _datetime_timezone
 from pathlib import Path
+
+_logger = logging.getLogger(__name__)
 
 # ── Dépendances optionnelles ────────────────────────────────────────
 
@@ -885,6 +888,140 @@ def _fit_hero_font(draw, main: str, unit: str, max_width: float, base: int,
 
 # ── Helpers de dessin ───────────────────────────────────────────────
 
+# ──────────────────────────────────────────────────────────────
+# Cache de la COUCHE STATIQUE du rendu (textes récurrents)
+# ──────────────────────────────────────────────────────────────
+# Coût mesuré (duo, 640×640) : ~4 ms de dessin par cycle, dont ~80 % de
+# rastérisation de glyphes TTF + mesures de texte. Les libellés fixes
+# (« SYSTEM MONITOR », « CPU », « RAM »…), les noms de points de montage et
+# l'heure (figée pendant toute une minute) sont IDENTIQUES d'un cycle à
+# l'autre : on garde leur bitmap (sprite RGBA) et leur largeur au lieu de
+# re-rasteriser à chaque image.
+#
+# Règles :
+#   - rendu PIXEL-IDENTIQUE (même position, même antialiasing) ;
+#   - un texte vu UNE SEULE FOIS (les valeurs, qui changent à chaque cycle)
+#     n'est jamais mis en cache : seule la 2ᵉ occurrence promeut le texte ;
+#   - caches bornés (vidés franchement au dépassement) ; accès dict sûrs
+#     entre threads (le monitoring, l'aperçu et les vignettes partagent le
+#     processus) — au pire un rendu est refait.
+_TEXT_RASTER_CACHE = {}
+_TEXT_METRIC_CACHE = {}
+_TEXT_SEEN = {}
+_TEXT_CACHE_MAX = 512
+_TEXT_SEEN_MAX = 8192
+
+
+def _fill_key(fill):
+    """Clé hachable d'une couleur de remplissage (tuple, entier ou None)."""
+    if fill is None:
+        return None
+    if isinstance(fill, (tuple, list)):
+        return tuple(fill)
+    return fill
+
+
+def _text_cache_clear():
+    """Vide les caches de texte (tests de fidélité, mémoire bornée)."""
+    _TEXT_RASTER_CACHE.clear()
+    _TEXT_METRIC_CACHE.clear()
+    _TEXT_SEEN.clear()
+
+
+def _promote_text(key) -> bool:
+    """2ᵉ vue d'un même texte → il devient candidat au cache."""
+    seen = _TEXT_SEEN.get(key)
+    if seen is None:
+        if len(_TEXT_SEEN) >= _TEXT_SEEN_MAX:
+            _TEXT_SEEN.clear()
+        _TEXT_SEEN[key] = 1
+        return False
+    _TEXT_SEEN[key] = seen + 1
+    return True
+
+
+def _build_text_sprite(text: str, font, fill, start) -> tuple:
+    """Sprite RGBA d'un texte, rastérisé par la MÊME routine que ``draw.text``.
+
+    PIL positionne le texte au sous-pixel près (``getmask2(..., start=…)``) :
+    on reproduit exactement ce chemin pour que le collage soit
+    PIXEL-IDENTIQUE (vérifié par comparaison octet à octet).
+
+    Returns:
+        ``(sprite, ox, oy)`` ou ``(None, 0, 0)`` si la police ne s'y prête pas
+        (police bitmap) → l'appelant retombe sur le tracé direct.
+    """
+    if not isinstance(font, ImageFont.FreeTypeFont):
+        return None, 0, 0
+    try:
+        mask, offset = font.getmask2(text, "L", start=start)
+    except Exception:  # pragma: no cover - police exotique
+        return None, 0, 0
+    if not isinstance(mask, Image.Image):
+        mask = Image.Image()._new(mask)
+    mask = mask.copy()
+    if isinstance(fill, (tuple, list)):
+        color = tuple(fill)[:3]
+    elif isinstance(fill, int):
+        color = (fill, fill, fill)
+    else:  # pragma: no cover - couleur exotique
+        return None, 0, 0
+    ink = Image.new("RGB", mask.size, color)
+    return (ink, mask), offset[0], offset[1]
+
+
+class _CachedDraw:
+    """Enveloppe d'``ImageDraw`` : cache le rendu des textes RÉCURRENTS.
+
+    Tout le reste (rectangles, arcs, jauges…) est délégué à l'objet
+    d'origine : les fonctions de rendu ne changent pas d'une ligne.
+    """
+
+    def __init__(self, draw):
+        self._draw = draw
+        self._image = draw._image
+
+    def __getattr__(self, name):
+        return getattr(self._draw, name)
+
+    def textlength(self, text, font=None, **kwargs):
+        if kwargs:                     # variantes exotiques : pas de cache
+            return self._draw.textlength(text, font=font, **kwargs)
+        key = (text, id(font))
+        value = _TEXT_METRIC_CACHE.get(key)
+        if value is not None:
+            return value
+        value = self._draw.textlength(text, font=font)
+        if len(_TEXT_METRIC_CACHE) >= _TEXT_CACHE_MAX:
+            _TEXT_METRIC_CACHE.clear()
+        _TEXT_METRIC_CACHE[key] = value
+        return value
+
+    def text(self, xy, text, fill=None, font=None, anchor=None, **kwargs):
+        if anchor not in (None, "la") or kwargs or fill is None:
+            return self._draw.text(xy, text, fill=fill, font=font,
+                                   anchor=anchor, **kwargs)
+        x, y = xy
+        ix, iy = int(x), int(y)
+        # PIL rastérise les glyphes avec le décalage SUB-PIXEL (partie
+        # fractionnaire) : il fait partie de la clé du cache.
+        start = (round(x - ix, 4), round(y - iy, 4))
+        key = (text, id(font), _fill_key(fill), start)
+        entry = _TEXT_RASTER_CACHE.get(key)
+        if entry is None:
+            if not _promote_text(key):
+                return self._draw.text(xy, text, fill=fill, font=font)
+            sprite, ox, oy = _build_text_sprite(text, font, fill, start)
+            if sprite is None:
+                return self._draw.text(xy, text, fill=fill, font=font)
+            if len(_TEXT_RASTER_CACHE) >= _TEXT_CACHE_MAX:
+                _TEXT_RASTER_CACHE.clear()
+            entry = (sprite, ox, oy)
+            _TEXT_RASTER_CACHE[key] = entry
+        (ink, mask), ox, oy = entry
+        self._image.paste(ink, (ix + ox, iy + oy), mask)
+
+
 def _text_len(draw, s, font):
     return draw.textlength(s, font=font)
 
@@ -1354,13 +1491,22 @@ def render_monitoring_image(stats: dict, output_path: str,
         options = list(DEFAULT_OPTIONS)
 
     img = Image.new("RGB", SCREEN_SIZE, pal.bg)
-    draw = ImageDraw.Draw(img)
+    # Couche de dessin enveloppée : les textes récurrents (titre, libellés
+    # fixes, heure) sont collés depuis le cache — rendu pixel-identique.
+    draw = _CachedDraw(ImageDraw.Draw(img))
     RENDERERS[layout](draw, pal, stats, list(options), _time_text(now, timezone))
 
     try:
-        img.save(output_path, "PNG")
+        # compress_level=1 : le PNG reste valide et strictement identique au
+        # pixel ; seul le déflate est moins agressif (mesuré : ~17 ms → ~12 ms
+        # par cycle sur 640×640, soit l'essentiel du coût de rendu).
+        img.save(output_path, "PNG", compress_level=1)
         return True
-    except Exception:
+    except Exception as exc:
+        # Un échec d'écriture disque ne doit plus être TOTALEMENT silencieux :
+        # la boucle de monitoring ne reçoit qu'un booléen False.
+        _logger.error("monitor : écriture de l'image impossible (%s) : %s",
+                      output_path, exc)
         return False
 
 

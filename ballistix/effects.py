@@ -252,6 +252,10 @@ def _render_incandescence(t: float, params: Dict[str, Any],
     - amplitude par défaut 30 % → 100 % de la teinte de base (bien visible) ;
     - périodes par pixel autour de ``cycle_seconds`` (aspect organique) ;
     - scintillement déterministe d'environ 12 Hz, pondéré par ``sparkle``.
+
+    Chaque LED a TOUJOURS sa propre phase/amplitude : le principe même de
+    l'incandescence est de ne jamais être uniforme, y compris quand toutes
+    les LEDs partagent la même couleur de base.
     """
     cycle = max(1e-6, float(params["cycle_seconds"]))
     low = min(params["min_brightness"], params["max_brightness"])

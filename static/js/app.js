@@ -76,6 +76,19 @@ const state = {
   },
 
   /**
+   * Diffuse une FRAME d'animation transitoire (couleurs d'affichage).
+   *
+   * Seuls les observateurs abonnés à l'événement 'frame' (canvas, aperçu)
+   * sont appelés : ni 'colors' (tuiles DnD reconstruites, comparaison à la
+   * référence) ni '*' (dirty). Auparavant la frame était émise comme
+   * 'colors' → le conteneur DnD était reconstruit ~30×/s et les clics se
+   * perdaient entre mousedown et mouseup.
+   */
+  emitFrame() {
+    (this._listeners['frame'] || []).forEach((cb) => cb());
+  },
+
+  /**
    * Notifie tous les observateurs après modification.
    * Appelé automatiquement après les mutations.
    */
@@ -519,13 +532,27 @@ function handleWSMessage(data) {
     case 'animation_frame':
       // Couche transitoire : les frames n'écrivent QUE l'affichage.
       // L'état marche/arrêt vient de animation_started/stopped/status.
+      // Événement 'frame' dédié : le canvas se redessine, mais les tuiles
+      // DnD / le dirty ne sont PAS reconstruits à chaque frame.
       if (data.colors) {
         for (const [stickId, leds] of Object.entries(data.colors)) {
           state.colors[stickId] = leds;
         }
-        state.emit('colors');
+        state.emitFrame();
       }
       break;
+
+    case 'animation_error': {
+      // Le moteur s'est arrêté sur une erreur : ne plus croire que ça tourne.
+      if (data.status) applyLightingStatus(data.status);
+      else applyLightingStatus({ running: false, mode: 'static' });
+      syncDisplayToBaseColors();
+      refreshAnimationUI();
+      scheduleDirtyUpdate();
+      toast('⚠ ' + (data.message || 'Animation arrêtée (erreur moteur)'), 'error');
+      refreshAnimationState();
+      break;
+    }
 
     case 'animation_started': {
       applyLightingStatus({ ...data, running: true });
@@ -955,7 +982,9 @@ async function refreshDisplayStatus() {
     const data = await apiFetch('/kraken/display/status');
     const stopBtn = document.getElementById('kraken-btn-stop-display');
     if (stopBtn) stopBtn.disabled = !(data && data.running);
+    return data;
   } catch (err) { /* silencieux */ }
+  return null;
 }
 
 /* ── Écran LCD : deux sélecteurs (Palette × Disposition) ────────
@@ -1457,7 +1486,7 @@ function scheduleKrakenApply() {
     krakenApplyTimer = null;
     const config = getKrakenMonitorConfig();
     try {
-      await apiFetch('/kraken/display/update', {
+      const data = await apiFetch('/kraken/display/update', {
         method: 'POST',
         body: {
           interval: krakenInterval(),
@@ -1467,10 +1496,43 @@ function scheduleKrakenApply() {
           timezone: config.timezone,
         },
       });
+      // L'échec n'est PLUS avalé : la réponse porte running/last_error.
+      reportKrakenDisplayState(data, 'Réglages LCD appliqués');
     } catch (err) {
-      // Silencieux : le prochain start reprendra les valeurs de l'UI.
+      toast('⚠ Affichage LCD non mis à jour : '
+        + (err && err.message ? err.message : err), 'error');
+      refreshDisplayStatus();
     }
   }, 400);
+}
+
+/** Confronte une réponse d'affichage Kraken au contrat attendu.
+
+    Deux cas d'échec silencieux auparavant :
+      • un mode ACTIF (monitor/gallery) mémorisé alors que le thread n'est
+        pas vivant → le LCD est figé ;
+      • ``last_error`` remonté par le backend (échec liquidctl / rendu).
+    Dans les deux cas : message clair + resynchronisation de l'état. */
+function reportKrakenDisplayState(data, okLabel) {
+  if (!data || typeof data !== 'object') return;
+  const active = data.mode === 'monitor' || data.mode === 'gallery';
+  if (active && data.running === false) {
+    toast('⚠ Affichage LCD inactif : le moteur « ' + data.mode
+      + ' » ne tourne pas. Relancez le mode.', 'error');
+    // Resynchronisation : l'état serveur fait foi (bouton Arrêter désactivé).
+    // Pas de ré-entrée dans hydrateKrakenControls : il appelle déjà cette
+    // fonction → boucle de requêtes.
+    refreshDisplayStatus();
+    return;
+  }
+  if (data.last_error) {
+    toast('⚠ Affichage LCD : ' + data.last_error, 'error');
+    refreshDisplayStatus();
+    return;
+  }
+  if (okLabel && active && data.running) {
+    refreshDisplayStatus();
+  }
 }
 
 /** Démarre le mode monitoring. */
@@ -2054,6 +2116,9 @@ async function hydrateKrakenControls() {
       }
       const stopBtn = document.getElementById('kraken-btn-stop-display');
       if (stopBtn) stopBtn.disabled = !st.running;
+      // Mode actif mémorisé mais thread mort (ou échec liquidctl) : le LCD
+      // est figé — on le signale au lieu de laisser l'échec muet.
+      reportKrakenDisplayState(st, null);
     }
   } catch (err) { /* silencieux */ }
 }
@@ -2141,6 +2206,20 @@ function updateAnimationCycleLabel() {
   el.textContent = 'cycle ≈ ' + real.toFixed(1).replace('.', ',') + ' s';
 }
 
+/** Signale à l'utilisateur un moteur en erreur ou arrêté.
+    Le backend expose désormais ``error`` / ``fatal`` / ``failures`` :
+    auparavant l'échec du moteur était totalement muet côté UI. */
+function reportAnimationStatus(data) {
+  if (!data || typeof data !== 'object') return;
+  const error = data.error || null;
+  if (!error) return;
+  if (data.fatal || !data.running) {
+    toast('⚠ Animation arrêtée : ' + error, 'error');
+  } else {
+    toast('⚠ Animation : ' + error, 'error');
+  }
+}
+
 /** Réhydrate l'état lumière complet depuis le serveur + met à jour l'UI.
     (Après un F5 le boot serveur a rechargé `lighting` : pas de faux dirty.) */
 async function refreshAnimationState() {
@@ -2150,6 +2229,7 @@ async function refreshAnimationState() {
     if (state.lighting.running) setMatrixMode(true);
     refreshAnimationUI();
     scheduleDirtyUpdate();
+    reportAnimationStatus(data);
   } catch (err) { /* silencieux : UI laissée dans son état connu */ }
   updateAnimationButtons();
 }
@@ -2571,6 +2651,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   state.on('sticks', renderCanvas);
   state.on('colors', renderCanvas);
+  state.on('frame', renderCanvas);   // frames d'animation (transitoires)
   state.on('selected', renderCanvas);
 
   // ── Color Controls ─────────────────────────────────
@@ -2585,8 +2666,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   // ── Mode classique / matrice ──
-  // Bascule purement visuelle du canvas ; l'état est resynchronisé au boot
-  // (si une animation est reprise, refreshAnimationState repasse en matrice).
+  // Bascule PUREMENT VISUELLE du canvas (aucun effet sur le moteur) :
+  // l'état est resynchronisé au boot (si une animation est reprise,
+  // refreshAnimationState repasse en matrice). Comme le canvas reste
+  // cliquable dans les DEUX modes, choisir une couleur ne demande plus
+  // d'arrêter l'animation.
   setMatrixMode = function (on) {
     matrixMode = !!on;
     const btn = document.getElementById('btn-toggle-mode');
@@ -2596,23 +2680,15 @@ document.addEventListener('DOMContentLoaded', async () => {
       indicator.textContent = matrixMode ? 'Mode matrice' : 'Mode classique';
       indicator.className = matrixMode ? 'badge matrix' : 'badge';
     }
-    if (canvasEl) canvasEl.style.cursor = matrixMode ? 'default' : 'pointer';
     ledCanvas.setOrientation(matrixMode ? 'matrix'
       : (state.lastOrientation || 'vertical'));
   };
 
   document.getElementById('btn-toggle-mode').addEventListener('click', () => {
-    const next = !matrixMode;
-    setMatrixMode(next);
-    if (!next) {
-      // Mode matrice OFF : l'éclairage repasse RÉELLEMENT au repos (état + UI).
-      if (state.lighting.running) {
-        stopAnimation();
-      } else {
-        updateAnimationButtons();
-        scheduleDirtyUpdate();
-      }
-    }
+    // Le bouton ⊞/⊟ ne change QUE la vue : il n'arrête PLUS l'animation
+    // (auparavant, repasser en mode classique tuait l'effet en cours).
+    setMatrixMode(!matrixMode);
+    updateAnimationButtons();
   });
 
   // ── Animation ──

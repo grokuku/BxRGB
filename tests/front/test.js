@@ -539,6 +539,83 @@
       document.getElementById('anim-cycle').textContent.indexOf('6,0 s') !== -1,
       document.getElementById('anim-cycle').textContent);
 
+    // 5 bis) SÉLECTION D'UNE LED PENDANT L'ANIMATION.
+    // Bug signalé : impossible de sélectionner la 1re barrette pendant
+    // l'animation (canvas inerte en mode matrice, tuiles DnD reconstruites
+    // à chaque frame, hit-test décalé de LED_GAP).
+    const canvasEl = document.getElementById('led-canvas');
+    const ledCanvas = canvasEl && canvasEl.__ledCanvas;
+    check('canvas : instance exposée (seam de test)', !!ledCanvas);
+    check('animation en cours : vue matrice active',
+      !!ledCanvas && ledCanvas.orientation === 'matrix',
+      ledCanvas && ledCanvas.orientation);
+
+    // (a) Les frames WS ne doivent plus reconstruire les tuiles DnD.
+    const tileBefore = document.querySelectorAll('.dnd-stick')[0];
+    for (let i = 0; i < 30; i++) {
+      window.handleWSMessage({
+        type: 'animation_frame',
+        colors: {
+          stick_0: Array.from({ length: 8 }, () => [i, 0, 0]),
+          stick_1: Array.from({ length: 8 }, () => [0, i, 0]),
+        },
+      });
+    }
+    const tileAfter = document.querySelectorAll('.dnd-stick')[0];
+    check('frames d\'animation : tuile DnD conservée (pas reconstruite)',
+      !!tileBefore && tileBefore === tileAfter);
+    check('frames d\'animation : affichage canvas mis à jour',
+      state.colors.stick_0[0][0] === 29,
+      JSON.stringify(state.colors.stick_0 && state.colors.stick_0[0]));
+
+    // (b) Clic sur une LED en mode matrice → LED sélectionnée.
+    const clickDraw = (x, y) => {
+      const rect = canvasEl.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const scaleX = (canvasEl.width / dpr) / rect.width || 1;
+      const scaleY = (canvasEl.height / dpr) / rect.height || 1;
+      canvasEl.dispatchEvent(new MouseEvent('click', {
+        bubbles: true,
+        clientX: rect.left + x / scaleX,
+        clientY: rect.top + y / scaleY,
+      }));
+    };
+    const cell = ledCanvas.getMatrixCellRect(0, 3);
+    check('géométrie matrice disponible (cellule ligne 0 / colonne 3)', !!cell);
+    clickDraw(cell.x + cell.w / 2, cell.y + cell.h / 2);
+    await sleep(60);
+    check('clic en mode matrice : LED sélectionnée (stick_0 / LED 4)',
+      !!state.selected && state.selected.stick_id === 'stick_0' &&
+      state.selected.led_idx === 3, JSON.stringify(state.selected));
+    check('clic en mode matrice : panneau couleur actif',
+      document.getElementById('led-info').textContent.indexOf('LED') !== -1,
+      document.getElementById('led-info').textContent);
+
+    // (c) Le bouton ⊟ ne doit plus arrêter l'animation en passant en classique.
+    const stopsBeforeToggle = calls(await stats(), '/api/animation/stop').length;
+    document.getElementById('btn-toggle-mode').click();
+    await sleep(120);
+    check('bascule ⊟ : l\'animation continue (aucun /animation/stop)',
+      calls(await stats(), '/api/animation/stop').length === stopsBeforeToggle,
+      'stops=' + calls(await stats(), '/api/animation/stop').length);
+    check('bascule ⊟ : vue classique affichée',
+      document.getElementById('mode-indicator').textContent.indexOf('classique') !== -1,
+      document.getElementById('mode-indicator').textContent);
+
+    // (d) Hit-test vertical aligné sur le rendu (bord gauche = bonne LED).
+    state.selected = null;
+    state.emit('selected');
+    const vpos = ledCanvas._getLedPosition(0, 0);
+    clickDraw(vpos.x + 1, vpos.y + 1);
+    await sleep(60);
+    check('hit-test vertical aligné sur le rendu (bord gauche = LED 7 de stick_0)',
+      !!state.selected && state.selected.stick_id === 'stick_0' &&
+      state.selected.led_idx === 7, JSON.stringify(state.selected));
+
+    // Retour en vue matrice pour la suite du scénario.
+    document.getElementById('btn-toggle-mode').click();
+    await sleep(80);
+
     // 6) Couleurs éditées PENDANT l'animation : base_colors + dirty.
     document.querySelectorAll('.dnd-stick')[0].click();
     await sleep(80);

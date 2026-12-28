@@ -40,6 +40,11 @@ MAX_FRAME_DT = 1.0
 # Cadence de mise à jour des stats fps (fenêtre glissante, en secondes).
 FPS_WINDOW = 0.5
 
+# Nombre de frames consécutives en échec avant de déclarer le moteur en
+# panne FATALE (notification ``on_fatal``). Une frame ratée ne tue pas la
+# boucle ; un rendu cassé en permanence doit quand même être signalé.
+MAX_CONSECUTIVE_FAILURES = 50
+
 
 def _as_float(value: Any, default: float) -> float:
     try:
@@ -86,7 +91,8 @@ class EffectRunner:
                  framerate: int = 30,
                  refresh: float = 20.0,
                  clock: Optional[Callable[[], float]] = None,
-                 sleep: Optional[Callable[[float], None]] = None):
+                 sleep: Optional[Callable[[float], None]] = None,
+                 on_fatal: Optional[Callable[[Optional[BaseException]], None]] = None):
         """
         Args:
             effect_id: identifiant d'effet (registre ``EFFECTS``).
@@ -100,6 +106,9 @@ class EffectRunner:
             refresh: écritures matérielles max par seconde (1–30 Hz).
             clock: horloge monotone injectable (défaut ``time.monotonic``).
             sleep: sommeil injectable (défaut ``time.sleep``).
+            on_fatal: callback appelé (depuis le thread du moteur) si la
+                boucle s'arrête sur une erreur FATALE ; reçoit l'exception.
+                Permet au serveur de prévenir les clients WebSocket.
 
         Raises:
             UnknownEffectError: si ``effect_id`` n'existe pas.
@@ -114,11 +123,15 @@ class EffectRunner:
         self._refresh = clamp_refresh(refresh)
         self._clock = clock or time.monotonic
         self._sleep = sleep or time.sleep
+        self._on_fatal = on_fatal
 
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self._error: Optional[BaseException] = None
+        self._fatal = False
+        self._failures = 0
+        self._consecutive_failures = 0
 
         # Statistiques (lues/écrites sous GIL : scalaires simples).
         self._phase = 0.0
@@ -138,6 +151,9 @@ class EffectRunner:
                 return
             self._running = True
             self._error = None
+            self._fatal = False
+            self._failures = 0
+            self._consecutive_failures = 0
             self._phase = 0.0
             self._frames = 0
             self._writes = 0
@@ -184,8 +200,13 @@ class EffectRunner:
 
     @property
     def error(self) -> Optional[BaseException]:
-        """Dernière exception fatale de la boucle (None si tout va bien)."""
+        """Dernière exception rencontrée (frame ratée ou panne fatale)."""
         return self._error
+
+    @property
+    def fatal(self) -> bool:
+        """True si la boucle s'est arrêtée sur une erreur fatale."""
+        return self._fatal
 
     # ── Réglages à chaud (relus à chaque frame) ──────────────
 
@@ -223,6 +244,8 @@ class EffectRunner:
             "refresh": self._refresh,
             "cycle_seconds": round(cycle, 4) if cycle is not None else None,
             "error": str(self._error) if self._error else None,
+            "fatal": self._fatal,
+            "failures": self._failures,
         }
 
     # ── Boucle ────────────────────────────────────────────────
@@ -232,8 +255,28 @@ class EffectRunner:
             return self._base_colors()
         return self._base_colors
 
+    def _note_error(self, exc: BaseException, where: str) -> None:
+        """Journalise une erreur NON fatale (une frame ratée ≠ mort du moteur).
+
+        Le journal est rate-limité : une erreur par frame à 30 fps noierait
+        la sortie du daemon.
+        """
+        self._error = exc
+        self._failures += 1
+        self._consecutive_failures += 1
+        if self._failures <= 3 or self._failures % 100 == 0:
+            print(f"⚠ Animation engine ({self._effect}) échec {where} : {exc} "
+                  f"(échec #{self._failures})")
+
     def _run(self) -> None:
-        """Boucle de rendu — vitesse/framerate/refresh relus à chaque frame."""
+        """Boucle de rendu — vitesse/framerate/refresh relus à chaque frame.
+
+        Tout le corps est protégé : une frame qui échoue (``render``, lecture
+        des couleurs de base, écriture) est journalisée et COMPTÉE, mais ne
+        tue jamais la boucle. Seule une panne de la boucle elle-même ou
+        ``MAX_CONSECUTIVE_FAILURES`` frames ratées d'affilée arrêtent le
+        thread — la panne est alors notifiée via ``on_fatal``.
+        """
         clock = self._clock
         sleep = self._sleep
         last = clock()
@@ -250,19 +293,33 @@ class EffectRunner:
                 # ⚠ LA VITESSE EST LUE ICI, À CHAQUE FRAME.
                 self._phase += dt * self._speed
 
-                frame = render(self._effect, self._phase, self._params,
-                               self._read_base_colors())
-                self._frames += 1
+                # RENDU ET LECTURE DES COULEURS DE BASE SOUS PROTECTION :
+                # une config corrompue ou un rendu qui lève ne doit pas
+                # arrêter l'animation pour toujours (thread mort en silence).
+                frame = None
+                try:
+                    frame = render(self._effect, self._phase, self._params,
+                                   self._read_base_colors())
+                except Exception as exc:
+                    self._note_error(exc, "rendu")
+                    if self._consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                        raise RuntimeError(
+                            f"rendu en échec {self._consecutive_failures} "
+                            f"frames consécutives : {exc}") from exc
 
-                refresh = self._refresh
-                if (self._last_write_at is None
-                        or (now - self._last_write_at) >= 1.0 / refresh):
-                    try:
-                        self._writer(frame)
-                        self._writes += 1
-                    except Exception as exc:  # transport : on ne tue pas l'effet
-                        print(f"⚠ Écriture frame {self._effect}: {exc}")
-                    self._last_write_at = now
+                if frame is not None:
+                    self._consecutive_failures = 0
+                    self._frames += 1
+
+                    refresh = self._refresh
+                    if (self._last_write_at is None
+                            or (now - self._last_write_at) >= 1.0 / refresh):
+                        try:
+                            self._writer(frame)
+                            self._writes += 1
+                        except Exception as exc:  # transport : on ne tue pas l'effet
+                            self._note_error(exc, "écriture")
+                        self._last_write_at = now
 
                 # fps réel (fenêtre glissante sur l'horloge moteur).
                 self._fps_window_frames += 1
@@ -280,9 +337,15 @@ class EffectRunner:
                     sleep(wait)
         except Exception as exc:
             self._error = exc
+            self._fatal = True
             print(f"⚠ Animation engine error ({self._effect}): {exc}")
         finally:
             self._running = False
+            if self._fatal and self._on_fatal is not None:
+                try:
+                    self._on_fatal(self._error)
+                except Exception as cb_exc:  # jamais tuer le thread là-dessus
+                    print(f"⚠ Animation engine on_fatal: {cb_exc}")
 
 
 __all__ = [
@@ -295,6 +358,7 @@ __all__ = [
     "REFRESH_MAX",
     "MAX_FRAME_DT",
     "FPS_WINDOW",
+    "MAX_CONSECUTIVE_FAILURES",
     "clamp_speed",
     "clamp_framerate",
     "clamp_refresh",

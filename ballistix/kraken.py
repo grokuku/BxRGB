@@ -57,6 +57,28 @@ MIN_INTERVAL = 2.0            # plancher réaliste (un subprocess par image)
 MAX_INTERVAL = 60.0
 DEFAULT_INTERVAL = 10.0
 
+# Plancher d'attente RÉEL entre deux cycles d'affichage. Même si le cycle
+# dépasse la cadence cible (ou avec interval="asap"), on ne martèle jamais
+# liquidctl en continu : un seul process peut ouvrir le Z53, et un
+# enchaînement sans attente = charge CPU permanente + collisions USB.
+MIN_LOOP_WAIT = 0.5
+
+# Attente maximale du thread d'affichage à l'arrêt. Un thread arrêté en
+# cours de sous-processus liquidctl peut finir son cycle (max CMD_TIMEOUT) :
+# on ne bloque JAMAIS un appelant (route REST, reconfigure) 20 s pour ça
+# — le thread est daemon et sort seul à la fin de son cycle.
+DISPLAY_JOIN_TIMEOUT = 3.0
+
+# ── Cache de la température du liquide ─────────────────────────────
+# Dans la boucle de monitoring, le relevé ``kraken_status()`` est un
+# SOUS-PROCESSUS liquidctl (~0,25–0,6 s de CPU) : c'est le seul poste
+# coûteux du cycle. Les autres métriques (CPU/GPU/RAM/VRAM/disques) passent
+# par psutil / /sys — donc AUCUN sous-processus — et restent relues à CHAQUE
+# cycle. La température du liquide a une forte inertie thermique : on ne la
+# sonde que toutes les ~10 s et on réutilise la dernière valeur connue.
+# Cadence du monitoring inchangée (2 s par défaut) → N = 5 cycles.
+LIQUID_TEMP_TTL_SECONDS = 10.0
+
 # Options d'affichage monitoring connues (miroir de ballistix/monitor.py).
 DEFAULT_OPTIONS = ["cpu", "gpu", "ram", "vram", "disks", "liquid"]
 
@@ -95,6 +117,83 @@ KEEP_TIMEZONE = object()
 _display_lock = threading.Lock()
 _active_thread = None          # Thread courant (monitoring ou gallery)
 _stop_event = None             # threading.Event pour arrêter le thread
+
+# Un seul process liquidctl peut ouvrir le Z53 : le verrou sérialise les
+# poussées d'image (monitor / gallery / ancien thread en cours d'arrêt).
+_lcd_push_lock = threading.Lock()
+
+# Santé du thread d'affichage (exposée par kraken_display_status) : sans
+# elle, un échec liquidctl ou un thread mort restait totalement silencieux.
+_health_lock = threading.Lock()
+_display_health = {
+    "cycles": 0,             # cycles d'affichage exécutés (monitor + gallery)
+    "failures": 0,           # échecs CONSÉCUTIFS (remis à 0 par un succès)
+    "last_error": None,      # dernier message d'erreur (cycle ou push LCD)
+    "last_error_at": None,   # horodatage du dernier échec
+    "last_ok_at": None,      # horodatage de la dernière image poussée
+}
+
+
+def _reset_display_health() -> None:
+    """Remet le compteur de santé à zéro (nouveau thread = nouveau départ)."""
+    with _health_lock:
+        _display_health.update({
+            "cycles": 0, "failures": 0, "last_error": None,
+            "last_error_at": None, "last_ok_at": None,
+        })
+
+
+def _record_display_cycle() -> None:
+    with _health_lock:
+        _display_health["cycles"] += 1
+
+
+def _record_display_ok() -> None:
+    with _health_lock:
+        _display_health["failures"] = 0
+        _display_health["last_ok_at"] = time.time()
+
+
+def _record_display_failure(message: str) -> None:
+    with _health_lock:
+        _display_health["failures"] += 1
+        _display_health["last_error"] = str(message)
+        _display_health["last_error_at"] = time.time()
+
+
+def _display_health_snapshot() -> dict:
+    with _health_lock:
+        return dict(_display_health)
+
+
+def _push_lcd_image(path: str, animated: bool = False,
+                    context: str = "display") -> bool:
+    """Pousse une image sur le LCD via liquidctl — sérialisé et TRACÉ.
+
+    Le retour de :func:`kraken_set_lcd_image` n'est plus jeté : un échec
+    alimente ``kraken_display_status()`` (``last_error`` / ``failures``) et
+    les journaux du daemon, pour que l'UI puisse alerter.
+    """
+    with _lcd_push_lock:
+        result = kraken_set_lcd_image(path, animated=animated)
+    if result.get("ok"):
+        _record_display_ok()
+        return True
+    error = result.get("error") or "Échec de l'affichage LCD"
+    _record_display_failure(f"{context} : {error}")
+    _logger.warning("kraken %s : push LCD échoué — %s", context, error)
+    return False
+
+
+def _loop_wait(stop_event, interval, elapsed) -> None:
+    """Attente entre deux cycles d'affichage, avec PLANCHER réel.
+
+    ``next_wait_seconds`` peut renvoyer 0 (cadence plus courte que le cycle,
+    ou interval="asap") : on impose ``MIN_LOOP_WAIT`` pour ne jamais
+    enchaîner les sous-processus liquidctl en continu.
+    """
+    wait = max(next_wait_seconds(interval, elapsed), MIN_LOOP_WAIT)
+    stop_event.wait(wait)
 
 
 def kraken_get_settings() -> dict:
@@ -147,6 +246,11 @@ def kraken_update_settings(lcd: dict = None, display: dict = None) -> dict:
 
 def _run_cmd(args, timeout=CMD_TIMEOUT):
     """Exécute une commande liquidctl sans jamais lever d'exception.
+
+    ⚠ POINT D'INJECTION UNIQUE des appels liquidctl : toutes les commandes
+    du module passent par ici (un seul ``subprocess.run`` dans le fichier).
+    Le remplacement prévu par un binaire natif (Rust) se fera donc par une
+    simple substitution de cette fonction, sans toucher aux appelants.
 
     Retourne un dict {"ok": bool, "code": int, "stdout": str, "stderr": str}.
     """
@@ -1091,7 +1195,13 @@ def kraken_stop_display() -> dict:
         thread = _active_thread
         _active_thread = None
     if thread and thread.is_alive():
-        thread.join(timeout=CMD_TIMEOUT + 5)
+        # Join BORNÉ : un thread arrêté en plein sous-processus liquidctl
+        # (max CMD_TIMEOUT) ne doit pas geler l'appelant. Il est daemon et
+        # sort seul : son stop_event est déjà armé.
+        thread.join(timeout=DISPLAY_JOIN_TIMEOUT)
+        if thread.is_alive():
+            _logger.info("kraken : thread d'affichage encore en fin de cycle "
+                         "(join %ss)", DISPLAY_JOIN_TIMEOUT)
     kraken_update_settings(display={"mode": None})
     return {"ok": True, "message": "Affichage automatique arrêté"}
 
@@ -1118,6 +1228,7 @@ def _start_display_thread(target, name):
     stop_event = threading.Event()
     thread = threading.Thread(target=target, args=(stop_event,),
                               name=name, daemon=True)
+    _reset_display_health()
     with _display_lock:
         _stop_event = stop_event
         _active_thread = thread
@@ -1126,14 +1237,20 @@ def _start_display_thread(target, name):
 
 
 def kraken_display_status() -> dict:
-    """État du thread d'affichage + réglages d'affichage mémorisés.
+    """État du thread d'affichage + santé + réglages mémorisés.
 
     Utilisé par GET /api/kraken/display/status : liquidctl ne remonte
-    rien, donc mode/theme/options/interval viennent de l'état mémoire.
+    rien, donc mode/palette/options/interval viennent de l'état mémoire.
+    ``running`` = thread vivant ; ``failures``/``last_error`` = santé du
+    dernier cycle (un échec liquidctl n'est plus silencieux).
     """
     status = _display_thread_status()
     with _state_lock:
         status.update(dict(_settings["display"]))
+    status.update(_display_health_snapshot())
+    status["active"] = status.get("mode") in ("monitor", "gallery")
+    status["healthy"] = bool(status.get("running")) and \
+        not status.get("failures")
     return status
 
 
@@ -1150,16 +1267,26 @@ def kraken_gallery_start(interval: float = DEFAULT_INTERVAL) -> dict:
         idx = 0
         while not stop_event.is_set():
             cycle_start = time.monotonic()
-            f = files[idx % len(files)]
-            path = str(_gallery_dir() / f["name"])
-            result = kraken_set_lcd_image(path, animated=f.get("is_gif", False))
-            if not result["ok"]:
-                stop_event.wait(5)  # Erreur : retente dans 5s
+            # Tout le corps est protégé : une exception (fichier disparu,
+            # rendu, liquidctl…) ne doit JAMAIS tuer le thread en silence.
+            try:
+                _record_display_cycle()
+                f = files[idx % len(files)]
+                path = str(_gallery_dir() / f["name"])
+                if not _push_lcd_image(path, animated=f.get("is_gif", False),
+                                       context="gallery"):
+                    stop_event.wait(max(5.0, MIN_LOOP_WAIT))
+                    continue
+                idx += 1
+            except Exception as exc:
+                _record_display_failure(f"gallery : cycle en échec — {exc}")
+                _logger.exception("kraken gallery : cycle en échec")
+                stop_event.wait(max(5.0, MIN_LOOP_WAIT))
                 continue
-            idx += 1
-            # Date-butoir : le push liquidctl est décompté de la cadence.
+            # Date-butoir : le push liquidctl est décompté de la cadence,
+            # avec un plancher réel pour ne pas marteler liquidctl.
             elapsed = time.monotonic() - cycle_start
-            stop_event.wait(next_wait_seconds(interval, elapsed))
+            _loop_wait(stop_event, interval, elapsed)
 
     _start_display_thread(_gallery_loop, "kraken-gallery")
     kraken_update_settings(display={"mode": "gallery", "interval": interval})
@@ -1224,25 +1351,60 @@ def kraken_monitor_start(interval: float = DEFAULT_INTERVAL, theme: str = None,
     interval = normalize_interval(interval)
     options = _normalize_options(options)
     screen_path = str(_store_dir() / "monitor.png")
+    # Nombre de cycles entre deux relevés liquidctl de la température du
+    # liquide (5 à l'intervalle par défaut de 2 s).
+    liquid_poll_every = liquid_temp_poll_interval(interval)
+    liquid_cache = {"value": None}
+    cycle_index = 0
 
     def _monitor_loop(stop_event):
+        nonlocal cycle_index
         while not stop_event.is_set():
             cycle_start = time.monotonic()
-            stats = collect_system_stats()
-            # Ajoute la température liquide du Kraken si dispo
+            # Tout le corps est protégé : une exception (collecte, rendu PIL,
+            # liquidctl…) ne doit JAMAIS tuer le thread en silence — c'était
+            # la cause du LCD figé (thread mort, mode resté à « monitor »).
             try:
-                s = kraken_status()
-                if s["ok"] and s["data"].get("liquid_temperature") is not None:
-                    stats["liquid_temp"] = s["data"]["liquid_temperature"]
-            except Exception:
-                pass
-            if _render_monitor_frame(stats, screen_path, new_palette,
-                                     new_layout, options,
-                                     timezone=new_timezone):
-                kraken_set_lcd_image(screen_path, animated=False)
-            # Date-butoir : le rendu + le push liquidctl sont décomptés.
+                _record_display_cycle()
+                cycle_index += 1
+                stats = collect_system_stats()
+                # Température du liquide : SOUS-PROCESSUS liquidctl coûteux
+                # → sondée tous les N cycles seulement (1er cycle inclus),
+                # la dernière valeur connue est réutilisée entre deux
+                # sondages. Un échec de liquidctl conserve la valeur en
+                # cache au lieu de casser le cycle.
+                if (cycle_index - 1) % liquid_poll_every == 0:
+                    try:
+                        s = kraken_status()
+                        if (s.get("ok")
+                                and s.get("data", {}).get("liquid_temperature")
+                                is not None):
+                            liquid_cache["value"] = \
+                                s["data"]["liquid_temperature"]
+                    except Exception:
+                        _logger.debug(
+                            "kraken monitor : relevé liquidctl impossible",
+                            exc_info=True)
+                # Jamais lu (None) → on n'ajoute RIEN : le rendu affiche
+                # « indisponible » au lieu d'une valeur périmée inventée.
+                if liquid_cache["value"] is not None:
+                    stats["liquid_temp"] = liquid_cache["value"]
+                if _render_monitor_frame(stats, screen_path, new_palette,
+                                         new_layout, options,
+                                         timezone=new_timezone):
+                    _push_lcd_image(screen_path, animated=False,
+                                    context="monitor")
+                else:
+                    _record_display_failure(
+                        "monitor : rendu de l'image impossible")
+                    _logger.warning("kraken monitor : rendu impossible")
+            except Exception as exc:
+                _record_display_failure(f"monitor : cycle en échec — {exc}")
+                _logger.exception("kraken monitor : cycle en échec")
+            # Date-butoir : le rendu + le push liquidctl sont décomptés,
+            # avec un plancher réel (jamais d'enchaînement continu).
             elapsed = time.monotonic() - cycle_start
-            stop_event.wait(next_wait_seconds(interval, elapsed))
+            _loop_wait(stop_event, interval, elapsed)
 
     _start_display_thread(_monitor_loop, "kraken-monitor")
     kraken_update_settings(display={
@@ -1265,16 +1427,37 @@ def _interval_label(interval) -> str:
     return f"une image toutes les {float(interval):.0f}s"
 
 
+def liquid_temp_poll_interval(interval) -> int:
+    """Nombre de cycles de monitoring entre deux relevés liquidctl (N ≥ 1).
+
+    La température du liquide est une grandeur LENTE (inertie thermique) et
+    son relevé coûte un sous-processus liquidctl : on la sonde toutes les
+    ~``LIQUID_TEMP_TTL_SECONDS`` (10 s) au lieu de chaque cycle.
+
+    - interval 2 s (défaut utilisateur) → 5 cycles ;
+    - interval ≥ 10 s → 1 cycle (le cycle est déjà plus long que le TTL) ;
+    - interval « asap » → cadence plancher ``MIN_INTERVAL`` (5 cycles).
+    """
+    target = interval_target_seconds(interval)
+    if target <= 0.0:
+        target = MIN_INTERVAL
+    return max(1, int(round(LIQUID_TEMP_TTL_SECONDS / target)))
+
+
 def kraken_display_reconfigure(interval=None, theme=None, options=None,
                                palette=None, layout=None,
                                timezone=KEEP_TIMEZONE) -> dict:
     """Applique en TEMPS RÉEL des réglages d'affichage (sans changer de mode).
 
-    l'état mémoire est toujours mis à jour (palette/disposition/capteurs/
+    L'état mémoire est toujours mis à jour (palette/disposition/capteurs/
     intervalle/fuseau) : c'est lui que POST /api/save fige dans la référence.
-    Si un thread d'affichage tourne, il est RELANCÉ avec les nouveaux
-    paramètres (le dé-bounce ~400 ms est fait côté front pour éviter la
-    rafale). ``timezone=KEEP_TIMEZONE`` conserve le fuseau mémorisé ;
+    La SOURCE DE VÉRITÉ pour relancer la boucle est ce mode mémorisé —
+    PAS l'état du thread : si ``mode == "monitor"`` (ou ``"gallery"``), le
+    thread est (re)démarré même s'il est mort (exception, OOM, arrêt
+    inattendu). Avant, un thread mort n'était JAMAIS ranimé par un réglage
+    (palette/disposition/intervalle/fuseau) : seul « Monitor » le relançait.
+
+    ``timezone=KEEP_TIMEZONE`` conserve le fuseau mémorisé ;
     ``None``/``"local"`` le réinitialise à l'heure locale du processus.
 
     Returns:
@@ -1304,20 +1487,31 @@ def kraken_display_reconfigure(interval=None, theme=None, options=None,
         "interval": new_interval,
     })
 
-    running = _display_thread_status().get("running")
     restarted = False
-    if running and mode == "monitor":
+    error = None
+    # SOURCE DE VÉRITÉ = le mode MÉMORISÉ (ce que l'utilisateur a demandé),
+    # pas l'état du thread. Un thread mort est RANIMÉ par un simple réglage.
+    if mode == "monitor":
         res = kraken_monitor_start(new_interval, palette=new_palette,
                                    layout=new_layout, options=new_options,
                                    timezone=new_timezone)
         restarted = bool(res.get("ok"))
-    elif running and mode == "gallery":
+        error = None if restarted else (res.get("error") or
+                                        "Redémarrage du monitoring impossible")
+    elif mode == "gallery":
         res = kraken_gallery_start(new_interval)
         restarted = bool(res.get("ok"))
+        error = None if restarted else (res.get("error") or
+                                        "Redémarrage du diaporama impossible")
+
+    if error:
+        _record_display_failure(f"reconfigure : {error}")
+        _logger.warning("kraken reconfigure : %s", error)
 
     status = kraken_display_status()
     status["ok"] = True
     status["restarted"] = restarted
+    status["error"] = error
     return status
 
 

@@ -49,6 +49,28 @@ from .kraken import (
 # ── Version du daemon (exposée par GET /api/status) ──────────
 DAEMON_VERSION = "0.0.1"
 
+# Au-delà de ce délai, une diffusion de frame WS encore « en vol » est
+# considérée comme bloquée (client muet) et une nouvelle est autorisée.
+WS_FRAME_TIMEOUT = 5.0
+
+
+def _sanitize_color(color: Any) -> List[int]:
+    """Couleur ``[R, G, B]`` bornée 0-255 ; forme invalide → noir.
+
+    Utilisé pour la couche ``base_colors`` : une couleur malformée venue de
+    ``config.json`` (``int(color[0])`` sans validation) levait ``IndexError``
+    ou ``TypeError`` dans le thread du moteur d'animation et l'arrêtait pour
+    toujours. Ici : jamais d'exception.
+    """
+    try:
+        if not isinstance(color, (list, tuple)) or len(color) < 3:
+            return [0, 0, 0]
+        return [max(0, min(255, int(color[0]))),
+                max(0, min(255, int(color[1]))),
+                max(0, min(255, int(color[2])))]
+    except (TypeError, ValueError):
+        return [0, 0, 0]
+
 # ── Modèles Pydantic ──────────────────────────────────────────
 
 class ColorsBody(BaseModel):
@@ -149,6 +171,11 @@ def _restore_kraken_hardware(lcd: dict, display: dict) -> None:
 class WSManager:
     """Gère les connexions WebSocket et le broadcast à tous les clients."""
 
+    # Un client bloqué ne doit pas geler la boucle asyncio (donc la diffusion
+    # des frames) : chaque envoi est borné dans le temps, un client muet est
+    # écarté au lieu de faire s'empiler des tâches.
+    SEND_TIMEOUT = 2.0
+
     def __init__(self):
         self.connections: List[WebSocket] = []
 
@@ -161,11 +188,16 @@ class WSManager:
             self.connections.remove(ws)
 
     async def broadcast(self, message: dict):
-        """Envoie un message JSON à tous les clients connectés."""
+        """Envoie un message JSON à tous les clients connectés.
+
+        Chaque envoi est borné par ``SEND_TIMEOUT`` : un client lent est
+        déconnecté plutôt que de retarder indéfiniment les autres.
+        """
         stale = []
         for conn in self.connections[:]:
             try:
-                await conn.send_json(message)
+                await asyncio.wait_for(conn.send_json(message),
+                                       timeout=self.SEND_TIMEOUT)
             except Exception:
                 stale.append(conn)
         for conn in stale:
@@ -207,6 +239,15 @@ class SMBusManager:
         self._sleep: Callable[[float], None] = time.sleep
         # Dernière luminosité connue (secours si aucun stick).
         self._last_brightness: int = 255
+        # Dernière erreur FATALE du moteur d'animation (exposée par
+        # GET /api/animation/status même après l'arrêt du runner).
+        self._last_anim_error: Optional[str] = None
+        # Diffusion WS des frames : une seule coroutine en vol à la fois
+        # (un client lent ne doit pas faire s'empiler 30 tâches/s → OOM).
+        self._ws_lock = threading.Lock()
+        self._ws_pending = False
+        self._ws_pending_since = 0.0
+        self._ws_frames_dropped = 0
 
     def set_smbus_refresh_rate(self, rate: float) -> float:
         """Définit le taux max d'écriture SMBus en animations (1-30 Hz)."""
@@ -688,12 +729,20 @@ class SMBusManager:
         Lit ``stick.colors`` — que le moteur ne modifie JAMAIS — et complète
         en noir s'il y a moins de 4 barrettes. Relu à chaque frame par le
         runner : une édition de couleur à chaud est donc prise en compte.
+
+        DURCI : une couleur venue de ``config.json`` peut être malformée
+        (``int(color[0])`` levait ``IndexError``/``TypeError`` et tuait la
+        boucle d'animation). Toute forme invalide → noir, jamais d'exception.
         """
+        colors: List[List[int]] = []
         with self._lock:
-            colors: List[List[int]] = []
             for stick in self._sticks[:4]:
-                for color in stick.colors[:8]:
-                    colors.append([int(color[0]), int(color[1]), int(color[2])])
+                try:
+                    raw = list(stick.colors)[:8]
+                except Exception:
+                    raw = []
+                for color in raw:
+                    colors.append(_sanitize_color(color))
         while len(colors) < 32:
             colors.append([0, 0, 0])
         return colors
@@ -704,6 +753,10 @@ class SMBusManager:
         Appelé par le runner au plus ``refresh`` fois par seconde. Diffuse
         aussi la frame aux clients WebSocket (le front anime le canvas) ; la
         couche persistable (``stick.colors``) reste intacte.
+
+        La diffusion WS est BORNÉE : rien n'est construit/soumis s'il n'y a
+        aucun client, et une seule coroutine est en vol à la fois (les
+        frames sont éphémères : en abandonner une est sans conséquence).
         """
         with self._lock:
             for stick_idx, stick in enumerate(self._sticks):
@@ -712,8 +765,24 @@ class SMBusManager:
                 if frame:
                     stick.write_colors(frame)
 
-        if loop is None:
+        self._broadcast_animation_frame(colors_flat)
+
+    def _broadcast_animation_frame(self, colors_flat: List[List[int]]) -> None:
+        """Diffuse une frame aux clients WS, sans jamais s'empiler."""
+        loop_ref = loop
+        if loop_ref is None or not ws_manager.connections:
             return
+        now = time.monotonic()
+        with self._ws_lock:
+            if self._ws_pending:
+                # La diffusion précédente n'est pas terminée : abandon explicite
+                # (sauf si elle est bloquée depuis trop longtemps → on reprend).
+                if now - self._ws_pending_since < WS_FRAME_TIMEOUT:
+                    self._ws_frames_dropped += 1
+                    return
+            self._ws_pending = True
+            self._ws_pending_since = now
+
         colors_dict = {
             f"stick_{stick_idx}": [
                 [min(255, max(0, int(c))) for c in px]
@@ -721,20 +790,26 @@ class SMBusManager:
             ]
             for stick_idx in range(len(self._sticks))
         }
+        message = {
+            "type": "animation_frame",
+            "colors": colors_dict,
+            "matrix": [
+                [min(255, max(0, int(c))) for c in px]
+                for px in colors_flat[:32]
+            ],
+        }
         try:
-            asyncio.run_coroutine_threadsafe(
-                ws_manager.broadcast({
-                    "type": "animation_frame",
-                    "colors": colors_dict,
-                    "matrix": [
-                        [min(255, max(0, int(c))) for c in px]
-                        for px in colors_flat[:32]
-                    ],
-                }),
-                loop,
-            )
+            future = asyncio.run_coroutine_threadsafe(
+                ws_manager.broadcast(message), loop_ref)
+            future.add_done_callback(self._ws_frame_done)
         except Exception as e:
+            self._ws_frame_done(None)
             print(f"⚠ WS broadcast: {e}")
+
+    def _ws_frame_done(self, _future) -> None:
+        """Libère le créneau de diffusion (callback du Future)."""
+        with self._ws_lock:
+            self._ws_pending = False
 
     def start_animation(self, effect: str = "incandescence", params: dict = None,
                         speed: Optional[float] = None,
@@ -782,6 +857,7 @@ class SMBusManager:
 
         self._lighting_mode = mode
         self._lighting_params = normalized_params
+        self._last_anim_error = None
         runner = EffectRunner(
             mode,
             normalized_params,
@@ -792,9 +868,38 @@ class SMBusManager:
             refresh=self._smbus_refresh_rate,
             clock=self._clock,
             sleep=self._sleep,
+            on_fatal=self._on_runner_fatal,  # morte du moteur → WS + état
         )
         self._runner = runner
         runner.start()
+
+    def _on_runner_fatal(self, exc: Optional[BaseException]) -> None:
+        """Appelé par le thread du moteur quand il s'arrête sur une PANNE.
+
+        Remet l'état lumière en repos (sinon le front croit que ça tourne
+        encore) et prévient les clients WebSocket.
+        """
+        message = f"Moteur d'animation arrêté : {exc}" if exc else \
+            "Moteur d'animation arrêté (erreur inconnue)"
+        self._last_anim_error = message
+        self._lighting_mode = "static"
+        self._lighting_params = {}
+        self._runner = None
+        print(f"⚠ {message}")
+        loop_ref = loop
+        if loop_ref is None or not ws_manager.connections:
+            return
+        try:
+            asyncio.run_coroutine_threadsafe(
+                ws_manager.broadcast({
+                    "type": "animation_error",
+                    "message": message,
+                    "status": self.animation_status(),
+                }),
+                loop_ref,
+            )
+        except Exception as e:
+            print(f"⚠ WS broadcast (animation_error): {e}")
 
     def stop_animation(self):
         """Arrête le moteur et ré-affiche les couleurs de base sur le matériel.
@@ -834,6 +939,10 @@ class SMBusManager:
         courante (paramètre de cycle ÷ vitesse) : elle change donc dès que
         la vitesse change, ce qui prouve l'effet à chaud. ``effect`` est le
         miroir legacy (None à l'arrêt) du champ ``mode``.
+
+        ``error`` / ``failures`` / ``fatal`` / ``frames`` / ``writes``
+        exposent la santé du moteur : auparavant une exception tuait le
+        thread en silence et le front croyait que l'animation tournait.
         """
         cycle: Optional[float] = None
         if self._lighting_mode != "static":
@@ -842,6 +951,7 @@ class SMBusManager:
             if base_cycle is not None:
                 cycle = base_cycle / self._anim_speed
         stats = self._runner.stats() if self._runner is not None else {}
+        error = stats.get("error") or self._last_anim_error
         return {
             "running": self.animation_running,
             "mode": self._lighting_mode,
@@ -852,6 +962,11 @@ class SMBusManager:
             "params": dict(self._lighting_params),
             "cycle_seconds": round(cycle, 4) if cycle is not None else None,
             "fps": stats.get("fps"),
+            "frames": stats.get("frames", 0),
+            "writes": stats.get("writes", 0),
+            "failures": stats.get("failures", 0),
+            "fatal": bool(stats.get("fatal", False)),
+            "error": error,
         }
 
     def set_animation_speed(self, speed: float) -> float:
@@ -1191,9 +1306,13 @@ async def start_animation(body: dict = {}):
     framerate = body.get("framerate")
     refresh = body.get("refresh")
 
+    # start_animation arrête l'ancien moteur (join jusqu'à 2 s) : on exécute
+    # l'appel bloquant HORS de la boucle asyncio pour ne pas geler la
+    # diffusion WebSocket.
     try:
-        smbus.start_animation(mode, params, speed=speed,
-                              framerate=framerate, refresh=refresh)
+        await asyncio.to_thread(smbus.start_animation, mode, params,
+                                speed=speed, framerate=framerate,
+                                refresh=refresh)
     except UnknownEffectError as e:
         raise HTTPException(400, str(e))
 
@@ -1211,7 +1330,7 @@ async def start_animation(body: dict = {}):
 @app.post("/api/animation/stop")
 async def stop_animation(body: dict = {}):
     """Arrête l'animation (retour aux couleurs de base) et retourne l'état."""
-    smbus.stop_animation()
+    await asyncio.to_thread(smbus.stop_animation)
     status = smbus.animation_status()
     await ws_manager.broadcast({"type": "animation_stopped"})
     return {"status": "ok", **status}
@@ -1275,8 +1394,12 @@ async def set_animation_refresh(body: dict = {}):
 
 @app.post("/api/rescan")
 async def rescan_buses():
-    """Rescanne les bus SMBus pour détecter les sticks."""
-    sticks = smbus.scan()
+    """Rescanne les bus SMBus pour détecter les sticks.
+
+    Le scan tient le verrou SMBus plusieurs secondes : il tourne dans un
+    thread pour ne pas geler la boucle asyncio (et la diffusion WS).
+    """
+    sticks = await asyncio.to_thread(smbus.scan)
     await ws_manager.broadcast({"type": "rescan", "sticks": sticks})
     return {"status": "ok", "sticks": sticks}
 
@@ -1310,8 +1433,22 @@ async def kraken_status_endpoint():
     tirets muets.
     """
     available = kraken_available()
-    detect = kraken_detect() if available else {"devices": [], "error": None}
-    status = kraken_status() if available else {"ok": False, "data": {}, "raw": "", "error": None}
+    if not available:
+        return {
+            "available": False,
+            "detected": False,
+            "devices": [],
+            "status": {},
+            "status_ok": False,
+            "status_missing": [],
+            "status_source": None,
+            "status_raw": "",
+            "error": None,
+        }
+    # Chaque appel Kraken = sous-processus liquidctl (jusqu'à 15 s) : hors de
+    # la boucle asyncio pour ne pas geler le serveur.
+    detect = await asyncio.to_thread(kraken_detect)
+    status = await asyncio.to_thread(kraken_status)
     return {
         "available": available,
         "detected": bool(detect.get("devices")),
@@ -1328,13 +1465,13 @@ async def kraken_status_endpoint():
 @app.post("/api/kraken/initialize")
 async def kraken_initialize_endpoint():
     """Initialise le Kraken (requis après chaque boot à froid)."""
-    return kraken_initialize()
+    return await asyncio.to_thread(kraken_initialize)
 
 
 @app.post("/api/kraken/lcd/mode")
 async def kraken_lcd_mode(body: KrakenModeBody):
     """Règle le mode de l'écran LCD (liquid)."""
-    return kraken_set_lcd_mode(body.mode)
+    return await asyncio.to_thread(kraken_set_lcd_mode, body.mode)
 
 
 @app.post("/api/kraken/lcd/image")
@@ -1355,7 +1492,7 @@ async def kraken_lcd_image(body: KrakenImageBody):
     except Exception as e:
         raise HTTPException(500, f"Sauvegarde de l'image impossible : {e}")
 
-    result = kraken_set_lcd_image(path, body.animated)
+    result = await asyncio.to_thread(kraken_set_lcd_image, path, body.animated)
     result["path"] = path
     return result
 
@@ -1369,13 +1506,13 @@ async def kraken_lcd_settings_endpoint():
 @app.post("/api/kraken/lcd/brightness")
 async def kraken_lcd_brightness(body: KrakenValueBody):
     """Règle la luminosité de l'écran LCD (0-100)."""
-    return kraken_set_lcd_brightness(body.value)
+    return await asyncio.to_thread(kraken_set_lcd_brightness, body.value)
 
 
 @app.post("/api/kraken/lcd/orientation")
 async def kraken_lcd_orientation(body: KrakenValueBody):
     """Règle l'orientation de l'écran LCD (0/90/180/270)."""
-    return kraken_set_lcd_orientation(body.value)
+    return await asyncio.to_thread(kraken_set_lcd_orientation, body.value)
 
 
 class KrakenGalleryAddBody(BaseModel):
@@ -1451,13 +1588,14 @@ async def kraken_gallery_delete_endpoint(body: KrakenGalleryDeleteBody):
 @app.post("/api/kraken/gallery/start")
 async def kraken_gallery_start_endpoint(body: KrakenDisplayBody):
     """Démarre le diaporama gallery."""
-    return kraken_gallery_start(body.interval)
+    return await asyncio.to_thread(kraken_gallery_start, body.interval)
 
 
 @app.post("/api/kraken/monitor/start")
 async def kraken_monitor_start_endpoint(body: KrakenDisplayBody):
     """Démarre le mode monitoring (stats système sur l'écran)."""
-    return kraken_monitor_start(
+    return await asyncio.to_thread(
+        kraken_monitor_start,
         body.interval,
         theme=body.theme,
         palette=body.palette,
@@ -1472,11 +1610,16 @@ async def kraken_display_update_endpoint(body: KrakenDisplayBody):
     """Applique en temps réel des réglages d'affichage (sans changer de mode).
 
     Met à jour palette/disposition/capteurs/intervalle/fuseau et RELANCE le
-    thread monitoring (ou gallery) s'il tourne déjà. Appelé par le front à
-    chaque sélection de palette/disposition, coche de capteur, changement
-    d'intervalle ou de fuseau horaire (débouncé).
+    thread monitoring (ou gallery) quand le mode mémorisé est actif — même
+    si le thread est mort. Appelé par le front à chaque sélection de
+    palette/disposition, coche de capteur, changement d'intervalle ou de
+    fuseau horaire (débouncé).
+
+    La reconfigure arrête le thread courant (join borné) : elle s'exécute
+    dans un thread pour ne pas geler la boucle asyncio.
     """
-    return kraken_display_reconfigure(
+    return await asyncio.to_thread(
+        kraken_display_reconfigure,
         interval=body.interval,
         theme=body.theme,
         palette=body.palette,
@@ -1515,7 +1658,7 @@ async def kraken_pending_endpoint():
 @app.post("/api/kraken/display/stop")
 async def kraken_display_stop_endpoint():
     """Arrête le thread d'affichage actif (monitoring ou gallery)."""
-    return kraken_stop_display()
+    return await asyncio.to_thread(kraken_stop_display)
 
 
 @app.get("/api/kraken/display/status")
@@ -1621,9 +1764,14 @@ async def kraken_layout_thumb_endpoint(key: str):
 
 @app.post("/api/kraken/monitor/preview")
 async def kraken_monitor_preview_endpoint(body: KrakenDisplayBody = None):
-    """Génère un aperçu du rendu monitoring (pour la page web)."""
+    """Génère un aperçu du rendu monitoring (pour la page web).
+
+    Rendu PIL + appels liquidctl : exécuté dans un thread pour ne pas
+    bloquer la boucle asyncio.
+    """
     body = body or KrakenDisplayBody()
-    return kraken_monitor_preview(
+    return await asyncio.to_thread(
+        kraken_monitor_preview,
         theme=body.theme,
         palette=body.palette,
         layout=body.layout,

@@ -22,7 +22,7 @@ La suite est verte si la dernière ligne affiche
 Dépendances : **Node** (mock) et **Chromium** headless (`/usr/bin/chromium`
 par défaut, surchargeable via `CHROMIUM=/chemin/chromium`).
 
-## Scénarios — 11 au total, 243 checks
+## Scénarios — 11 au total, 253 checks
 
 | Scénario | Requête URL | Checks |
 |---|---|---|
@@ -31,13 +31,13 @@ par défaut, surchargeable via `CHROMIUM=/chemin/chromium`).
 | `save2` | `?test=save2` | 11/11 |
 | `kraken` | `?test=kraken` | 17/17 |
 | `kraken-empty` | `?kraken=empty&test=kraken-empty` | 9/9 |
-| `anim` | `?test=anim&anim=fake` | 46/46 |
+| `anim` | `?test=anim&anim=fake` | 56/56 |
 | `anim2` | `?test=anim2` | 12/12 |
 | `themes-5` | `?test=themes` | 25/25 |
 | `themes-12` | `?themes=many&test=themes` | 26/26 |
 | `timezone` | `?test=timezone` | 31/31 |
 | `timezone-fallback` | `?tz=empty&test=timezone` | 30/30 |
-| **Total** | | **243** |
+| **Total** | | **253** |
 
 Les paires `save → save2` et `anim → anim2` partagent volontairement le **même
 serveur mock** : le second scénario simule un « F5 » après le premier et vérifie

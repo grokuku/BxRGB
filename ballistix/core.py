@@ -6,8 +6,45 @@ des LEDs Crucial Ballistix via SMBus.
 Protocole reverse-engineered depuis OpenRGB (CrucialController.cpp).
 """
 
+import logging
+import os
 import struct
+import threading
 from typing import List, Tuple, Optional
+
+_logger = logging.getLogger(__name__)
+
+# ──────────────────────────────────────────────────────────────
+# Transaction SMBus COMBINÉE (I2C_RDWR) — optimisation CPU/bus
+# ──────────────────────────────────────────────────────────────
+# Aujourd'hui une écriture de bloc = 2 ioctl (write_word_data pour
+# sélectionner le registre + write_block_data pour le bloc). Une trame de
+# couleurs = 3 blocs = 6 ioctl, soit 120-180 ioctl/s par barrette à
+# refresh 20-30. Une transaction combinée ``i2c_rdwr`` (smbus2) fait la
+# sélection ET le bloc en UNE transaction → 3 ioctl par trame.
+#
+# ⚠ RISQUE MATÉRIEL : certains contrôleurs/firmwares supportent mal les
+# transactions combinées (pas de STOP entre les deux messages). Le repli
+# sur l'ancien enchaînement est AUTOMATIQUE (API absente, exception, ou
+# 2 échecs consécutifs). Pour forcer l'ancien chemin sans toucher au code :
+#     BXRGB_SMBUS_COMBINED=0
+# (variable d'environnement lue au chargement du module).
+
+try:  # smbus2 est la dépendance de production ; optionnelle en test/CLI
+    from smbus2 import i2c_msg as _i2c_msg
+except Exception:  # pragma: no cover - smbus2 absent
+    _i2c_msg = None
+
+
+def _combined_enabled() -> bool:
+    """Interrupteur d'exploitation de la transaction combinée."""
+    raw = os.environ.get("BXRGB_SMBUS_COMBINED", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+SMBUS_COMBINED_ENABLED = _combined_enabled()
+# Nombre d'échecs consécutifs de la transaction combinée avant repli définitif.
+SMBUS_COMBINED_MAX_FAILURES = 2
 
 # ──────────────────────────────────────────────────────────────
 # Constantes (issues du reverse-engineering d'OpenRGB)
@@ -245,30 +282,90 @@ class CrucialStick:
         self.colors: List[Tuple[int, int, int]] = [(0, 0, 0)] * self.num_leds
         self._brightness = 255
         self._static_mode_set = False  # Mode static activé au premier send_direct_colors
+        # Verrou d'E/S : une TRAME (séquence de mode + 3 blocs R/G/B) doit
+        # être atomique du point de vue des autres écrivains (REST, moteur
+        # d'animation, luminosité). Sans lui, deux écrivains peuvent
+        # s'entrelacer entre le bloc R et le bloc B → trame déchirée
+        # (une LED sur deux à jour). RLock : les opérations composées
+        # (send_direct_colors → write_colors → set_mode_static) se rappellent.
+        self._io_lock = threading.RLock()
+        # Transaction combinée I2C_RDWR : désactivée par configuration ou
+        # après SMBUS_COMBINED_MAX_FAILURES échecs (firmware rétif).
+        self._combined_ok = SMBUS_COMBINED_ENABLED
+        self._combined_failures = 0
+        # Compteurs d'ioctl (diagnostic / micro-benchmarks).
+        self.ioctl_count = 0
 
     # ── Opérations bas niveau ─────────────────────────────────
 
     def _write_reg(self, reg: int) -> None:
         """Écrit l'adresse du registre (big-endian) sur le bus."""
+        self.ioctl_count += 1
         self.bus.write_word_data(self.address, 0x00, bswap16(reg))
 
     def register_write(self, reg: int, val: int) -> None:
         """Écrit un octet (0-255) dans un registre."""
-        self._write_reg(reg)
-        self.bus.write_byte_data(self.address, 0x01, val & 0xFF)
+        with self._io_lock:
+            self._write_reg(reg)
+            self.ioctl_count += 1
+            self.bus.write_byte_data(self.address, 0x01, val & 0xFF)
 
     def register_read(self, reg: int) -> int:
         """Lit un octet depuis un registre et retourne sa valeur (0-255)."""
-        self._write_reg(reg)
-        return self.bus.read_byte_data(self.address, 0x81)
+        with self._io_lock:
+            self._write_reg(reg)
+            self.ioctl_count += 1
+            return self.bus.read_byte_data(self.address, 0x81)
+
+    def _write_combined(self, reg: int, data: bytes) -> bool:
+        """Sélection du registre + bloc en UNE transaction ``i2c_rdwr``.
+
+        Équivaut exactement à l'enchaînement
+        ``write_word_data(addr, 0x00, bswap16(reg))`` puis
+        ``write_block_data(addr, 0x03, data)``, mais en 1 ioctl :
+          msg 1 : [cmd=0x00, reg_hi, reg_lo]   (registre, big-endian)
+          msg 2 : [cmd=0x03, count=N, data…]   (bloc)
+
+        Returns:
+            True si la trame est partie ; False → utiliser l'ancien chemin.
+        """
+        rdwr = getattr(self.bus, "i2c_rdwr", None)
+        if _i2c_msg is None or rdwr is None or not self._combined_ok:
+            return False
+        payload = list(data)
+        try:
+            rdwr(
+                _i2c_msg.write(self.address,
+                               [0x00, (reg >> 8) & 0xFF, reg & 0xFF]),
+                _i2c_msg.write(self.address, [0x03, len(payload), *payload]),
+            )
+            self.ioctl_count += 1
+        except Exception as exc:
+            self._combined_failures += 1
+            if self._combined_failures >= SMBUS_COMBINED_MAX_FAILURES:
+                self._combined_ok = False
+                _logger.warning(
+                    "SMBus 0x%02X : transaction combinée refusée (%s) — "
+                    "repli définitif sur write_word_data + write_block_data",
+                    self.address, exc)
+            return False
+        self._combined_failures = 0
+        return True
 
     def write_block(self, reg: int, data: bytes) -> None:
         """Écrit un bloc d'octets (max 32) dans un registre.
 
-        Envoie sur le bus : [cmd=0x03, count=N, data[0], ..., data[N-1]]
+        Chemin COMBINÉ (1 ioctl) quand le bus expose ``i2c_rdwr``, sinon
+        ancien enchaînement (2 ioctl) :
+          - combiné : voir :meth:`_write_combined` ;
+          - historique : [cmd=0x00, reg] puis [cmd=0x03, count=N, data…].
         """
-        self._write_reg(reg)
-        self.bus.write_block_data(self.address, 0x03, list(data))
+        with self._io_lock:
+            if self._write_combined(reg, data):
+                return
+            self._write_reg(reg)
+            self.ioctl_count += 1
+            self.bus.write_block_data(self.address, 0x03, list(data))
 
     # ── Contrôle des LEDs (mode direct) ───────────────────────
 
@@ -284,10 +381,24 @@ class CrucialStick:
         Ceci empêche l'animation par défaut du firmware d'écraser les couleurs
         envoyées en mode direct.
         """
-        self.register_write(0x820F, 0xCF)  # CRUCIAL_MODE_STATIC
-        self.register_write(0x82EE, 0x00)
-        self.register_write(0x82EF, 0x10)  # speed
-        self.register_write(0x82F0, 0x84)  # apply
+        with self._io_lock:
+            self.register_write(0x820F, 0xCF)  # CRUCIAL_MODE_STATIC
+            self.register_write(0x82EE, 0x00)
+            self.register_write(0x82EF, 0x10)  # speed
+            self.register_write(0x82F0, 0x84)  # apply
+
+    def _write_brightness_registers(self, level: int) -> None:
+        """Séquence SMBus de luminosité (0x82EE / 0x82EF / 0x82F0).
+
+        ⚠ Ces 3 registres sont PARTAGÉS avec :meth:`set_mode_static` : les
+        deux séquences sont incompatibles, la dernière écrite gagne. C'est
+        pourquoi :meth:`write_colors` repose la luminosité APRÈS la séquence
+        de mode statique : l'intention de l'utilisateur (niveau) est toujours
+        la dernière commande envoyée au contrôleur.
+        """
+        self.register_write(CRUCIAL_REG_BRIGHTNESS_CTL, 0xFF)
+        self.register_write(CRUCIAL_REG_BRIGHTNESS_VAL, level & 0xFF)
+        self.register_write(CRUCIAL_REG_BRIGHTNESS_END, 0x83)
 
     def send_direct_colors(self,
                            colors: Optional[List[Tuple[int, int, int]]] = None
@@ -302,9 +413,10 @@ class CrucialStick:
                 avant l'envoi. Pour n'envoyer qu'une frame transitoire sans
                 toucher aux couleurs de base, utiliser ``write_colors()``.
         """
-        if colors is not None:
-            self.colors = list(colors)
-        self.write_colors(self.colors)
+        with self._io_lock:
+            if colors is not None:
+                self.colors = list(colors)
+            self.write_colors(self.colors)
 
     def write_colors(self, colors: List[Tuple[int, int, int]]) -> None:
         """Écrit des couleurs TRANSITOIRES sur le bus, sans toucher ``self.colors``.
@@ -318,11 +430,6 @@ class CrucialStick:
           - 0x8340 : canaux verts
           - 0x8380 : canaux bleus
         """
-        # Désactiver les animations du firmware une seule fois
-        if not self._static_mode_set:
-            self.set_mode_static()
-            self._static_mode_set = True
-
         cols: List[Tuple[int, int, int]] = []
         for color in list(colors)[:self.num_leds]:
             channels = list(color[:3]) + [0, 0, 0]
@@ -338,22 +445,37 @@ class CrucialStick:
         g_block = bytes(c[1] for c in cols)
         b_block = bytes(c[2] for c in cols)
 
-        self.write_block(CRUCIAL_REG_DIRECT_R, r_block)
-        self.write_block(CRUCIAL_REG_DIRECT_G, g_block)
-        self.write_block(CRUCIAL_REG_DIRECT_B, b_block)
+        # Trame ATOMIQUE : la séquence de mode, les 3 blocs R/V/B et la
+        # luminosité sont écrits sous le même verrou — aucun autre écrivain
+        # ne peut s'intercaler entre le bloc rouge et le bloc bleu.
+        with self._io_lock:
+            # Désactiver les animations du firmware une seule fois (réarmé
+            # par tout changement de luminosité, voir set_brightness).
+            if not self._static_mode_set:
+                self.set_mode_static()
+                # Le mode statique réécrit 0x82EF (0x10) : on repose ensuite
+                # la luminosité pour ne pas laisser cette valeur parasite.
+                self._write_brightness_registers(self._brightness)
+                self._static_mode_set = True
+
+            self.write_block(CRUCIAL_REG_DIRECT_R, r_block)
+            self.write_block(CRUCIAL_REG_DIRECT_G, g_block)
+            self.write_block(CRUCIAL_REG_DIRECT_B, b_block)
 
     def set_led(self, idx: int, r: int, g: int, b: int) -> None:
         """Change la couleur d'une LED et l'envoie immédiatement."""
-        if 0 <= idx < self.num_leds:
-            self.colors[idx] = (r & 0xFF, g & 0xFF, b & 0xFF)
-            self.send_direct_colors()
+        with self._io_lock:
+            if 0 <= idx < self.num_leds:
+                self.colors[idx] = (r & 0xFF, g & 0xFF, b & 0xFF)
+                self.send_direct_colors()
 
     def set_all_leds(self, r: int, g: int, b: int) -> None:
         """Met toutes les LEDs à la même couleur et envoie."""
         color = (r & 0xFF, g & 0xFF, b & 0xFF)
-        for i in range(self.num_leds):
-            self.colors[i] = color
-        self.send_direct_colors()
+        with self._io_lock:
+            for i in range(self.num_leds):
+                self.colors[i] = color
+            self.send_direct_colors()
 
     def reset(self) -> None:
         """Éteint toutes les LEDs (met tout à 0)."""
@@ -366,23 +488,33 @@ class CrucialStick:
 
         Utile si le mode direct ne fonctionne pas sur certaines versions.
         """
-        self.register_write(CRUCIAL_REG_LED_SELECT, 1 << idx)
-        self.register_write(CRUCIAL_REG_LED_R, r & 0xFF)
-        self.register_write(CRUCIAL_REG_LED_G, g & 0xFF)
-        self.register_write(CRUCIAL_REG_LED_B, b & 0xFF)
-        self.register_write(CRUCIAL_REG_LED_APPLY, 0x01)
+        with self._io_lock:
+            self.register_write(CRUCIAL_REG_LED_SELECT, 1 << idx)
+            self.register_write(CRUCIAL_REG_LED_R, r & 0xFF)
+            self.register_write(CRUCIAL_REG_LED_G, g & 0xFF)
+            self.register_write(CRUCIAL_REG_LED_B, b & 0xFF)
+            self.register_write(CRUCIAL_REG_LED_APPLY, 0x01)
 
-        self.colors[idx] = (r & 0xFF, g & 0xFF, b & 0xFF)
+            self.colors[idx] = (r & 0xFF, g & 0xFF, b & 0xFF)
 
     # ── Luminosité ────────────────────────────────────────────
 
     def set_brightness(self, level: int) -> None:
-        """Règle la luminosité (0 = éteint, 255 = max)."""
-        level = max(0, min(255, level))
-        self._brightness = level
-        self.register_write(CRUCIAL_REG_BRIGHTNESS_CTL, 0xFF)
-        self.register_write(CRUCIAL_REG_BRIGHTNESS_VAL, level)
-        self.register_write(CRUCIAL_REG_BRIGHTNESS_END, 0x83)
+        """Règle la luminosité (0 = éteint, 255 = max).
+
+        La séquence réutilise 0x82EE/0x82EF/0x82F0 — les MÊMES registres que
+        :meth:`set_mode_static` (écritures contradictoires). On réarme donc
+        ``_static_mode_set`` : la prochaine trame repose la séquence de mode
+        statique PUIS la luminosité, au lieu de laisser le contrôleur dans
+        l'état intermédiaire de la séquence de luminosité.
+        """
+        level = max(0, min(255, int(level)))
+        with self._io_lock:
+            self._brightness = level
+            self._write_brightness_registers(level)
+            # Réarmement : la prochaine écriture de couleurs rejoue la
+            # séquence de mode statique (+ luminosité).
+            self._static_mode_set = False
 
     def get_brightness(self) -> int:
         """Retourne la luminosité courante."""
