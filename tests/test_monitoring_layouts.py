@@ -388,3 +388,243 @@ def test_layout_thumb_cache_and_purge(store):
     assert result["ok"] is True
     assert result["removed"] >= 1
     assert first.is_file()
+
+
+# ═══════════════════════════════════════════════════════════════
+# 7. Jauges du layout « classic » : doctrine _gauge_percent
+# ═══════════════════════════════════════════════════════════════
+#
+# Non-régression du défaut historique : dans ``_render_classic``, la barre
+# CPU recevait la CHARGE processeur (``cpu_percent``) et la barre GPU
+# recevait ``None`` (⇒ jamais remplie). Les mesures ci-dessous se font sur
+# les PIXELS du PNG rendu : on repère les bandes de jauge (runs contigus
+# non-fond ≥ 100 px) et on compare la longueur remplie à la longueur totale.
+
+PHOTO_STATS = {
+    "cpu_temp": 71.0,               # photo : CPU 71 °C
+    "gpu_temp": 48.0,               # photo : GPU 48 °C
+    "cpu_percent": 7.0,             # photo : charge CPU ~7 %
+    "ram": {"used": 17.8 * 1024**3, "total": 31.2 * 1024**3,
+            "percent": 66.0},
+    "vram": {"used": 2.3 * 1024**3, "total": 24.0 * 1024**3,
+             "percent": 2.3 / 24.0 * 100.0},   # photo : 2,3 / 24,0 Go
+    "disks": [{"mount": "/root/.config/ballistix",
+               "used": 562.9 * 1024**3, "total": 931.2 * 1024**3,
+               "percent": 61.0}],
+    "liquid_temp": 47.4,
+}
+
+
+def _gauge_bands(path, palette="data_center", min_run=100):
+    """Bandes de jauge d'un PNG rendu → [(y, [(x0, longueur, rempli)])].
+
+    Une ligne ``y`` appartient à une jauge si elle contient un run contigu
+    de pixels non-fond d'au moins ``min_run`` px (une ligne de texte n'en
+    produit jamais : les lettres sont séparées). ``rempli`` = pixels de la
+    bande dont la couleur n'est pas ``gauge_bg`` (donc le remplissage).
+    """
+    pal = monitor.PALETTES[palette]
+    bg, gauge_bg = pal.bg, pal.gauge_bg
+    with Image.open(path) as img:
+        rgb = img.convert("RGB")
+        w, h = rgb.size
+        rows = {}
+        for y in range(h):
+            runs, start = [], None
+            for x in range(w):
+                if rgb.getpixel((x, y)) != bg:
+                    if start is None:
+                        start = x
+                elif start is not None:
+                    runs.append((start, x - 1))
+                    start = None
+            if start is not None:
+                runs.append((start, w - 1))
+            long_runs = [r for r in runs if r[1] - r[0] + 1 >= min_run]
+            if long_runs:
+                rows[y] = long_runs
+
+        bands, cur = [], []
+        for y in sorted(rows):
+            if cur and y != cur[-1] + 1:
+                bands.append(cur)
+                cur = []
+            cur.append(y)
+        if cur:
+            bands.append(cur)
+
+        out = []
+        for band in bands:
+            ymid = band[len(band) // 2]
+            runs = []
+            for (x0, x1) in rows[ymid]:
+                length = x1 - x0 + 1
+                filled = sum(1 for x in range(x0, x1 + 1)
+                             if rgb.getpixel((x, ymid)) != gauge_bg)
+                runs.append((x0, length, filled))
+            out.append((band[0], runs))
+    return out
+
+
+def _classic_fill_ratios(tmp_path, stats, options, name) -> dict:
+    """Rapport rempli/largeur (%) de chaque ligne de jauge du layout classic.
+
+    Les lignes suivent l'ordre de dessin de ``_render_classic`` : une ligne
+    par option active (CPU, GPU, RAM, VRAM), puis une par disque (≤ 2).
+    """
+    out = tmp_path / f"classic-{name}.png"
+    assert monitor.render_monitoring_image(
+        stats, str(out), palette="data_center", layout="classic",
+        options=options, now=monitor.THUMB_NOW)
+    names = [m for m in ("cpu", "gpu", "ram", "vram") if m in options]
+    if "disks" in options:
+        names += ["disk"] * len((stats.get("disks") or [])[:2])
+    ratios = {}
+    for i, (_y, runs) in enumerate(_gauge_bands(out)):
+        key = names[i] if i < len(names) else f"row{i}"
+        x0, length, filled = runs[0]
+        ratios[key] = (filled / length * 100.0, length, filled)
+    return ratios
+
+
+def test_classic_cpu_gauge_uses_temperature_not_load(tmp_path):
+    """CPU 55 °C avec 5 % de charge → barre à ≈ 50 % (et NON 5 %)."""
+    stats = {"cpu_temp": 55.0, "cpu_percent": 5.0, "gpu_temp": None,
+             "ram": {}, "vram": {}, "disks": []}
+    ratio, length, filled = _classic_fill_ratios(
+        tmp_path, stats, ["cpu"], "cpu55")["cpu"]
+    assert ratio == pytest.approx(50.0, abs=2.0), (
+        f"barre CPU = {ratio:.1f} % ({filled}/{length} px) — attendu 50 % "
+        "(température 55 °C sur la plage 20–90 °C)"
+    )
+    # L'ancien comportement (charge processeur) donnerait ~5 %.
+    assert ratio > 10.0
+
+
+def test_classic_gpu_gauge_full_and_empty_bounds(tmp_path):
+    """GPU : 90 °C → ≈100 %, 20 °C → ≈0 %, température absente → 0 %."""
+    def gpu_ratio(temp, name):
+        stats = {"cpu_temp": None, "cpu_percent": 50.0, "gpu_temp": temp,
+                 "ram": {}, "vram": {}, "disks": []}
+        return _classic_fill_ratios(tmp_path, stats, ["gpu"], name)["gpu"][0]
+
+    assert gpu_ratio(90.0, "gpu90") == pytest.approx(100.0, abs=1.0)
+    assert gpu_ratio(20.0, "gpu20") == pytest.approx(0.0, abs=1.0)
+    assert gpu_ratio(48.0, "gpu48") == pytest.approx(40.0, abs=2.0)
+    assert gpu_ratio(None, "gpuna") == pytest.approx(0.0, abs=1.0)
+
+
+def test_classic_cpu_gauge_independent_of_cpu_percent(tmp_path):
+    """Faire varier ``cpu_percent`` ne change RIEN à la barre CPU."""
+    def render(pct, name):
+        stats = {"cpu_temp": 55.0, "cpu_percent": pct, "gpu_temp": None,
+                 "ram": {}, "vram": {}, "disks": []}
+        out = tmp_path / f"cpu-pct-{name}.png"
+        assert monitor.render_monitoring_image(
+            stats, str(out), palette="data_center", layout="classic",
+            options=["cpu"], now=monitor.THUMB_NOW)
+        return out
+
+    low = render(5.0, "low")
+    high = render(95.0, "high")
+    ratios = [_gauge_bands(p)[0][1][0] for p in (low, high)]
+    assert ratios[0] == ratios[1], "la barre CPU suit encore cpu_percent"
+    assert low.read_bytes() == high.read_bytes()
+
+
+def test_classic_photo_stats_gauges(tmp_path):
+    """Photo de l'utilisateur : CPU 71 °C / GPU 48 °C / VRAM 2,3-24 Go."""
+    ratios = _classic_fill_ratios(
+        tmp_path, PHOTO_STATS,
+        ["cpu", "gpu", "ram", "vram", "disks", "liquid"], "photo")
+    cpu, gpu = ratios["cpu"], ratios["gpu"]
+    vram = ratios["vram"]
+    # CPU : (71 - 20) / 70 = 72.9 % — surtout pas les 7 % de la charge.
+    assert cpu[0] == pytest.approx(72.9, abs=2.0)
+    assert cpu[0] > 50.0
+    # GPU : (48 - 20) / 70 = 40 % — la barre n'est plus vide.
+    assert gpu[0] == pytest.approx(40.0, abs=2.0)
+    assert gpu[2] > 100
+    # VRAM : pourcentage direct (2,3 / 24,0 Go ≈ 9,6 %).
+    assert vram[0] == pytest.approx(2.3 / 24.0 * 100.0, abs=1.5)
+    # RAM et disque : inchangés (pourcentage direct).
+    assert ratios["ram"][0] == pytest.approx(66.0, abs=1.5)
+    assert ratios["disk"][0] == pytest.approx(61.0, abs=1.5)
+
+
+def test_classic_gauges_share_doctrine_with_duo_and_rings(monkeypatch, tmp_path):
+    """Les 3 dispositions reçoivent les MÊMES pourcentages de jauge.
+
+    Instrumente ``_draw_gauge`` / ``_draw_ring`` : ``duo`` et ``rings``
+    passaient déjà par ``_gauge_percent`` — on vérifie qu'ils sont inchangés
+    et que ``classic`` les rejoint désormais (non-régression + correction).
+    """
+    seen = []
+    orig_gauge, orig_ring = monitor._draw_gauge, monitor._draw_ring
+
+    def spy_gauge(draw, x, y, width, height, percent, pal):
+        seen.append(None if percent is None else round(percent, 2))
+        return orig_gauge(draw, x, y, width, height, percent, pal)
+
+    def spy_ring(draw, cx, cy, radius, stroke, percent, pal):
+        seen.append(None if percent is None else round(percent, 2))
+        return orig_ring(draw, cx, cy, radius, stroke, percent, pal)
+
+    monkeypatch.setattr(monitor, "_draw_gauge", spy_gauge)
+    monkeypatch.setattr(monitor, "_draw_ring", spy_ring)
+
+    expected_head = [round(monitor._gauge_percent(PHOTO_STATS, m), 2)
+                     for m in ("cpu", "gpu", "ram", "vram")]
+    assert expected_head == [72.86, 40.0, 66.0, 9.58]
+
+    for layout in ("classic", "duo", "rings"):
+        del seen[:]
+        out = tmp_path / f"spy-{layout}.png"
+        assert monitor.render_monitoring_image(
+            PHOTO_STATS, str(out), palette="data_center", layout=layout,
+            options=["cpu", "gpu", "ram", "vram", "disks", "liquid"],
+            now=monitor.THUMB_NOW)
+        assert seen[:4] == expected_head, (
+            f"{layout} : pourcentages de jauge {seen[:4]} ≠ {expected_head}")
+
+
+def test_duo_hero_gauges_pixels_match_classic(tmp_path):
+    """Pixels : les jauges héros de ``duo`` = celles de ``classic``."""
+    duo = tmp_path / "duo-photo.png"
+    assert monitor.render_monitoring_image(
+        PHOTO_STATS, str(duo), palette="data_center", layout="duo",
+        options=["cpu", "gpu", "ram", "vram", "disks", "liquid"],
+        now=monitor.THUMB_NOW)
+    bands = _gauge_bands(duo)
+    # 1ʳᵉ bande = les 2 jauges héros (CPU à gauche, GPU à droite).
+    _y, runs = bands[0]
+    assert len(runs) == 2, f"attendu 2 jauges héros, vu {runs}"
+    cpu_pct = runs[0][2] / runs[0][1] * 100.0
+    gpu_pct = runs[1][2] / runs[1][1] * 100.0
+    assert cpu_pct == pytest.approx(72.9, abs=2.0)
+    assert gpu_pct == pytest.approx(40.0, abs=2.0)
+
+
+def test_classic_full_gauges_stay_inside_safe_circle(tmp_path):
+    """Barres pleines (99,9 °C / 99,8 %) : toujours 0 px hors du cercle."""
+    stats = {
+        "cpu_temp": 99.9, "gpu_temp": 99.9, "cpu_percent": 100.0,
+        "ram": {"used": 63.9 * 1024**3, "total": 64.0 * 1024**3,
+                "percent": 99.8},
+        "vram": {"used": 23.9 * 1024**3, "total": 24.0 * 1024**3,
+                 "percent": 99.6},
+        "disks": [{"mount": "/root/.config/ballistix",
+                   "used": 999.9 * 1024**3, "total": 1000.0 * 1024**3,
+                   "percent": 99.9}],
+        "liquid_temp": 49.9,
+    }
+    for palette in monitor.PALETTES:
+        out = tmp_path / f"classic-full-{palette}.png"
+        assert monitor.render_monitoring_image(
+            stats, str(out), palette=palette, layout="classic",
+            now=monitor.THUMB_NOW)
+        with Image.open(out) as img:
+            bad = monitor.count_pixels_outside_safe(
+                img.convert("RGB"), monitor.PALETTES[palette])
+        assert bad == 0, f"classic/{palette} : {bad} px hors du cercle sûr"
+

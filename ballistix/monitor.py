@@ -1172,7 +1172,12 @@ def _render_classic(draw, pal: Palette, stats: dict, options: list, now_text: st
        dépassement aux coins hauts, jusqu'à 79 pixels hors du cercle) ;
     3. tous les textes sont relevés au plancher f22 ; la bande liquide du bas
        est supprimée si la dernière ligne empiète dessus ou si le texte ne
-       tient plus dans la corde.
+       tient plus dans la corde ;
+    4. le remplissage des jauges suit la doctrine commune ``_gauge_percent``
+       (comme ``duo`` et ``rings``) : température mappée 20–90 °C pour
+       CPU/GPU, 20–50 °C pour le liquide, pourcentage direct pour RAM/VRAM.
+       La charge CPU (``cpu_percent``) n'est pas une jauge ; une température
+       absente laisse la barre vide (fond seul).
     """
     f_title = _load_font(32)
     f_label = _load_font(24)
@@ -1201,7 +1206,10 @@ def _render_classic(draw, pal: Palette, stats: dict, options: list, now_text: st
         label_w = _text_len(draw, label, f_label)
         value_w = _text_len(draw, value_str, f_value)
         if label_w + value_w + 10 > width:
-            value_str = "" if percent is None else f"{percent:.0f}%"
+            # Le pourcentage de repli est celui de la JAUGE — la même valeur
+            # que la barre matérialise, donc bornée 0–100 comme elle.
+            value_str = ("" if percent is None
+                         else f"{min(100.0, max(0.0, percent)):.0f}%")
             value_w = _text_len(draw, value_str, f_value)
             if label_w + value_w + 10 > width:
                 value_str = ""
@@ -1212,11 +1220,16 @@ def _render_classic(draw, pal: Palette, stats: dict, options: list, now_text: st
         last_bottom = y + 44
         y += row_h
 
+    # La jauge suit la doctrine commune ``_gauge_percent`` (température
+    # mappée 20–90 °C pour CPU/GPU, 20–50 °C pour le liquide, pourcentage
+    # direct pour RAM/VRAM) : la charge CPU n'est PAS une jauge — elle
+    # n'apparaît qu'à part, dans la valeur texte.
     if "cpu" in options:
         add_row("CPU", _fmt_temp(stats.get("cpu_temp")),
-                stats.get("cpu_percent"))
+                _gauge_percent(stats, "cpu"))
     if "gpu" in options:
-        add_row("GPU", _fmt_temp(stats.get("gpu_temp")), None)
+        add_row("GPU", _fmt_temp(stats.get("gpu_temp")),
+                _gauge_percent(stats, "gpu"))
     if "ram" in options:
         add_row("RAM", _fmt_pair(stats.get("ram")), _pct_of(stats, "ram"))
     if "vram" in options:
