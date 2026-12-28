@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """
-ballistix/kraken.py — Contrôle du NZXT Kraken Z53 via liquidctl.
+ballistix/kraken.py — Contrôle du NZXT Kraken Z53 via liquidctl / krakenctl.
 
-Wrappe les commandes liquidctl en subprocess pour contrôler :
+Wrappe les commandes de l'outil d'écran LCD en subprocess pour contrôler :
 - L'écran LCD 640x640 (mode liquid / image statique / GIF)
 - La luminosité et l'orientation de l'écran
 - L'initialisation du périphérique (requise après chaque boot à froid)
+
+Le binaire natif ``krakenctl`` (crate Rust de ``krakenctl/``, GPL-3.0-or-later,
+œuvre dérivée de liquidctl) remplace ``liquidctl`` quand il est présent dans le
+PATH : mêmes commandes, même protocole, sans interpréteur Python. ``liquidctl``
+reste le repli (absent du PATH, GIF animé, format d'image exotique).
 
 Aucune dépendance externe : uniquement la stdlib (subprocess, shutil,
 base64, pathlib).
@@ -31,7 +36,21 @@ _logger = logging.getLogger(__name__)
 
 # ── Constantes ───────────────────────────────────────────────────────
 
-LIQUIDCTL_CMD = "liquidctl"
+# Binaire de l'écran LCD : krakenctl (crate Rust ``krakenctl/``) s'il est dans
+# le PATH, sinon liquidctl. Même CLI dans les deux cas, mais le binaire natif
+# évite l'interpréteur Python (~0,25-0,6 s de CPU par appel).
+NATIVE_CMD = "krakenctl"
+# Code de sortie de krakenctl « opération non prise en charge » (GIF animé,
+# format d'image non décodable) → repli liquidctl.
+NATIVE_UNSUPPORTED_CODE = 4
+
+
+def _detect_tool() -> str:
+    """Binaire de l'écran LCD : ``krakenctl`` s'il est installé, sinon liquidctl."""
+    return NATIVE_CMD if shutil.which(NATIVE_CMD) else "liquidctl"
+
+
+LIQUIDCTL_CMD = _detect_tool()
 NZXT_VENDOR_ID = "1e71"
 # Filtre --match : toutes les descriptions liquidctl des Kraken contiennent
 # « Kraken ». Le seul vendor (« NZXT ») matcherait aussi d'autres devices
@@ -959,14 +978,31 @@ def kraken_set_lcd_mode(mode: str) -> dict:
     }
 
 
+def _image_command(binary: str, action: str, image_path: str) -> list:
+    """Commande d'affichage d'image (``binary`` = krakenctl ou liquidctl)."""
+    return [binary, "--match", KRAKEN_MATCH,
+            "set", "lcd", "screen", action, image_path]
+
+
 def kraken_set_lcd_image(image_path: str, animated: bool = False) -> dict:
     """Affiche une image (PNG/JPEG) ou un GIF animé sur l'écran LCD."""
     if not Path(image_path).is_file():
         return {"ok": False, "error": f"Fichier introuvable : {image_path}"}
 
     action = "gif" if animated else "static"
-    result = _run_cmd([LIQUIDCTL_CMD, "--match", KRAKEN_MATCH,
-                       "set", "lcd", "screen", action, image_path])
+    binary = LIQUIDCTL_CMD
+    if animated and binary != "liquidctl":
+        # Le binaire natif ne ré-encode pas les GIF animés (il répondrait
+        # code 4) : appel direct à liquidctl, qui le fait via Pillow.
+        binary = "liquidctl"
+    result = _run_cmd(_image_command(binary, action, image_path))
+    if (not result["ok"] and result["code"] == NATIVE_UNSUPPORTED_CODE
+            and binary != "liquidctl"):
+        # Format d'image non décodable par le binaire natif : repli liquidctl.
+        _logger.debug(
+            "krakenctl: %s non pris en charge (code %s) : repli liquidctl",
+            action, result["code"])
+        result = _run_cmd(_image_command("liquidctl", action, image_path))
     return {
         "ok": result["ok"],
         "message": result["stdout"] or result["stderr"] or f"Image {action} affichée",

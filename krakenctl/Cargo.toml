@@ -1,0 +1,30 @@
+[package]
+name = "krakenctl"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+license = "GPL-3.0-or-later"
+description = "Contrôle natif de l'écran LCD des NZXT Kraken Z (remplacement du sous-processus liquidctl pour BxRGB)"
+publish = false
+
+# Œuvre dérivée de liquidctl (https://github.com/liquidctl/liquidctl),
+# distribué sous GPL-3.0-or-later — voir LICENSE et l'en-tête de chaque fichier.
+[[bin]]
+name = "krakenctl"
+path = "src/main.rs"
+
+[dependencies]
+# /dev/hidrawN + poll() avec timeout
+rustix = { version = "0.38", default-features = false, features = ["std", "event", "fs"] }
+# Transfert bulk (endpoint 0x02) de l'image : libusb-1.0, compilé depuis les
+# sources embarquées (aucun en-tête ni libusb système requis au build).
+rusb = { version = "0.9", default-features = false, features = ["vendored"] }
+# Décodage PNG/JPEG de l'image rendue par BxRGB + resize/rotation.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

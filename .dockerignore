@@ -1,0 +1,32 @@
+# Contexte de build Docker : ne pas embarquer ce qui n'est pas utile à l'image.
+# (Sans ce fichier, `COPY . .` embarquait node_modules, .git et les caches.)
+
+# Build Rust du binaire natif krakenctl (recompilé dans l'étage dédié)
+krakenctl/target/
+
+# VCS et dépendances front (le harnais front tourne sur l'hôte, pas dans l'image)
+.git/
+.gitignore
+node_modules/
+package-lock.json
+
+# Caches et artefacts Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+
+# Sorties de tests et journaux
+tests/front/out/
+tests/front/screenshots/
+*.log
+ballistix_scanall_*.txt
+
+# Divers
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
