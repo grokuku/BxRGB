@@ -52,6 +52,11 @@ PID="$(start_server)"; sleep 0.5
 run_mode "kraken=empty&test=kraken-empty" "kraken-empty"
 stop_server "$PID"
 
+echo "── Scénario Kraken aucun périphérique (cause réelle affichée) ──"
+PID="$(start_server)"; sleep 0.5
+run_mode "kraken=nodevice&test=kraken-nodevice" "kraken-nodevice"
+stop_server "$PID"
+
 echo "── Scénario animations (hot-swap / dirty lighting / vitesse) ──"
 PID="$(start_server)"; sleep 0.5
 run_mode "test=anim&anim=fake" "anim"

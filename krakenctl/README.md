@@ -103,6 +103,12 @@ prise en charge (repli `liquidctl`).
 Stdout ne porte que des données exploitables (ligne(s) `Device #N: …, JSON,
 arbre, ou rien) ; stderr porte un message court par ligne, sans couleur.
 
+`list` est la commande de diagnostic : les nœuds hidraw présents mais non
+pris en charge y sont nommés sur stderr (ex. `krakenctl: hidraw0: 1e71:300c
+non pris en charge`), de sorte qu'« aucun Kraken détecté » ne soit plus
+confondu avec « pas de support du tout ». Les autres verbes restent muets
+sur ces nœuds.
+
 Exemple de sortie `status --json` (forme réelle de `liquidctl status --json`) :
 
 ```json
@@ -112,10 +118,18 @@ Exemple de sortie `status --json` (forme réelle de `liquidctl status --json`) :
 ## Tests
 
 ```
-cargo test --release --locked     # 82 tests (fonctions pures + fixtures)
+cargo test --release --locked     # 84 tests (fonctions pures + fixtures)
 cargo build --release --locked    # ~1,3 Mo
 ./target/release/krakenctl --self-test   # 25 vérifications, code 0/3
 ```
+
+⚠ **Build Docker** : l'étage `rust` du `Dockerfile` compile d'abord un
+`fn main() {}` factice (cache des dépendances) puis les vraies sources. Comme
+`COPY` préserve les mtimes du contexte (plus anciens que l'artefact factice),
+cargo jugeait la 2ᵉ compilation « fraîche » et l'image embarquait un binaire
+muet (code 0, aucune sortie). Le `Dockerfile` fait donc un `touch` des sources
+avant le second build et **vérifie la sortie** de `--self-test` par un `grep`
+(le code de retour seul ne prouve rien : un binaire factice sort en 0).
 
 `tests/fixtures/ref320.png` est un fixture 320×320 ; à cette taille le
 `resize` de Pillow est l'identité (vérifié), donc les empreintes FNV-1a du test

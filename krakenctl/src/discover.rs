@@ -144,12 +144,41 @@ fn usb_device_dir(start: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Résultat d'une énumération : les devices retenus et, pour le diagnostic,
+/// les nœuds hidraw présents mais écartés (raison lisible).
+pub struct Scan {
+    pub devices: Vec<Device>,
+    /// Ex. « hidraw0: 1e71:300c non pris en charge ».
+    pub skipped: Vec<String>,
+}
+
 /// Énumère les hidraw pris en charge sous `sysroot` (par défaut /sys).
 pub fn enumerate_in(sysroot: &Path) -> Vec<Device> {
+    scan(sysroot).devices
+}
+
+/// Comme [`enumerate_in`], mais signale sur stderr les nœuds hidraw présents
+/// mais non retenus. Sans cela, « aucun Kraken » est indiscernable de « pas
+/// de support du tout » : un PID voisin (1e71:300c, 2023/2024) ou un hidraw
+/// sans `HID_ID` reste invisible.
+pub fn enumerate_reporting_in(sysroot: &Path) -> Vec<Device> {
+    let result = scan(sysroot);
+    for note in &result.skipped {
+        eprintln!("krakenctl: {}", note);
+    }
+    result.devices
+}
+
+fn scan(sysroot: &Path) -> Scan {
     let class_dir = sysroot.join("class").join("hidraw");
     let entries = match std::fs::read_dir(&class_dir) {
         Ok(e) => e,
-        Err(_) => return Vec::new(),
+        Err(_) => {
+            return Scan {
+                devices: Vec::new(),
+                skipped: Vec::new(),
+            }
+        }
     };
 
     let mut names: Vec<String> = entries
@@ -160,19 +189,32 @@ pub fn enumerate_in(sysroot: &Path) -> Vec<Device> {
     names.sort_by_key(|n| n[6..].parse::<u32>().unwrap_or(u32::MAX));
 
     let mut out = Vec::new();
+    let mut skipped = Vec::new();
     for node in names {
         let dir = class_dir.join(&node);
         let uevent = match read_to_string(&dir.join("device").join("uevent")) {
             Some(t) => t,
-            None => continue,
+            None => {
+                skipped.push(format!("{}: uevent introuvable", node));
+                continue;
+            }
         };
         let info = match parse_hidraw_uevent(&uevent) {
             Some(i) => i,
-            None => continue,
+            None => {
+                skipped.push(format!("{}: HID_ID absent ou illisible", node));
+                continue;
+            }
         };
         let spec = match spec_for(info.vid, info.pid) {
             Some(s) => s,
-            None => continue,
+            None => {
+                skipped.push(format!(
+                    "{}: {:04x}:{:04x} non pris en charge",
+                    node, info.vid, info.pid
+                ));
+                continue;
+            }
         };
 
         let usb_dir = usb_device_dir(&dir.join("device"));
@@ -206,12 +248,20 @@ pub fn enumerate_in(sysroot: &Path) -> Vec<Device> {
             spec,
         });
     }
-    out
+    Scan {
+        devices: out,
+        skipped,
+    }
 }
 
 /// Énumère les hidraw pris en charge sur le système.
 pub fn enumerate() -> Vec<Device> {
     enumerate_in(Path::new(SYSFS_ROOT))
+}
+
+/// Variante bavarde de [`enumerate`] (utilisée par `krakenctl list`).
+pub fn enumerate_reporting() -> Vec<Device> {
+    enumerate_reporting_in(Path::new(SYSFS_ROOT))
 }
 
 /// Applique `--device` (nom sysfs ou chemin complet) puis `--match`.
@@ -358,6 +408,29 @@ MODALIAS=hid:b0003g0001v00001E71p00003008
     fn enumerate_in_ignores_unsupported_devices() {
         let root = fake_sysroot("unsupported", false);
         assert!(enumerate_in(&root).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unsupported_nodes_are_listed_for_the_diagnostic() {
+        // Diagnostic de `krakenctl list` : les hidraw écartés sont nommés
+        // (vid:pid en hexadécimal), sinon un PID voisin passe inaperçu.
+        let root = fake_sysroot("report", false);
+        let result = scan(&root);
+        assert!(result.devices.is_empty());
+        assert_eq!(
+            result.skipped,
+            vec!["hidraw3: 0db0:1000 non pris en charge".to_string()]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn supported_devices_are_not_reported_as_skipped() {
+        let root = fake_sysroot("report-empty", true);
+        let result = scan(&root);
+        assert_eq!(result.devices.len(), 1);
+        assert!(result.skipped.is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 

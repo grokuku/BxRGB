@@ -432,6 +432,18 @@ async function handleApi(req, res, u) {
   }
 
   if (p === '/api/kraken/status') {
+    if (S.krakenMode === 'nodevice') {
+      // Aucun device : le serveur remonte la raison réelle (ici un binaire
+      // muet) — le front doit l'afficher au lieu du message générique.
+      return json(res, 200, {
+        available: true, detected: false, devices: [], status: {},
+        status_ok: false, status_missing: [], status_source: 'text',
+        status_raw: '',
+        error: "krakenctl list n'a renvoyé aucun périphérique " +
+               '(code 0, sortie vide) ; repli liquidctl : ' +
+               'liquidctl introuvable dans le PATH',
+      });
+    }
     if (S.krakenMode === 'empty') {
       // Statut « illisible » (le bug vécu) : tirets + diagnostic côté front.
       return json(res, 200, {

@@ -973,8 +973,15 @@ fn run(args: Vec<String>) -> i32 {
         return cmd_prepare(path, &opts);
     }
 
+    // `list` sert aussi de diagnostic : on y signale les hidraw présents mais
+    // non pris en charge (voir discover::enumerate_reporting_in).
+    let devices = if cmd == Command::List {
+        discover::enumerate_reporting()
+    } else {
+        discover::enumerate()
+    };
     let selected = discover::select(
-        &discover::enumerate(),
+        &devices,
         opts.device.as_deref(),
         opts.filter.as_deref(),
     );

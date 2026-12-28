@@ -1,5 +1,5 @@
 /**
- * Assertions du harnais BxRGB (?test=1|save|save2|kraken|kraken-empty|themes|anim|anim2|timezone).
+ * Assertions du harnais BxRGB (?test=1|save|save2|kraken|kraken-empty|kraken-nodevice|themes|anim|anim2|timezone).
  * Injecté en <head> par server.js AVANT app.js pour :
  *   - collecter les erreurs JS dès le premier script ;
  *   - capter le log « Ballistix RGB Controller prêt » (window.__appReady).
@@ -216,6 +216,25 @@
       raw !== null && raw.textContent.indexOf('Liquid temperature') !== -1);
     check('contrôles encore actifs (device détecté)',
       document.getElementById('kraken-btn-monitor').disabled === false);
+  }
+  /* ═══════════ ?test=kraken-nodevice — cause réelle affichée ═══════════ */
+  async function suiteKrakenNodevice() {
+    document.querySelector('.tab-btn[data-tab="kraken"]').click();
+    await waitFor(() =>
+      document.getElementById('kraken-badge').textContent.indexOf('Non détecté') !== -1, 3000);
+    const el = document.getElementById('kraken-status');
+    check('badge « Non détecté »',
+      document.getElementById('kraken-badge').textContent.indexOf('Non détecté') !== -1);
+    check('message « Aucun périphérique NZXT » affiché',
+      el.textContent.indexOf('Aucun périphérique NZXT détecté') !== -1);
+    check('cause remontée par le serveur affichée',
+      el.textContent.indexOf("krakenctl list n'a renvoyé aucun périphérique") !== -1,
+      el.textContent.slice(0, 200));
+    check('les deux raisons (native + repli) visibles',
+      el.textContent.indexOf('repli liquidctl') !== -1 &&
+      el.textContent.indexOf('introuvable dans le PATH') !== -1);
+    check('contrôles désactivés (aucun device)',
+      document.getElementById('kraken-btn-monitor').disabled === true);
   }
   /* ═══════════ ?test=kraken — temps réel vague 2 ═══════════ */
   async function suiteKraken() {
@@ -826,6 +845,7 @@
 
   const suites = { '1': suiteBase, save: suiteSave, save2: suiteSave2,
                    kraken: suiteKraken, 'kraken-empty': suiteKrakenEmpty,
+                   'kraken-nodevice': suiteKrakenNodevice,
                    themes: suiteThemes, anim: suiteAnim, anim2: suiteAnim2,
                    timezone: suiteTimezone };
 

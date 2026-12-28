@@ -17,8 +17,21 @@ RUN mkdir -p src \
 # 2) Sources réelles : build + tests unitaires (fonctions pures et fixtures).
 COPY krakenctl/src ./src
 COPY krakenctl/tests ./tests
-RUN cargo build --release --locked \
-    && cargo test --release --locked
+# ⚠ Le `touch` n'est PAS cosmétique : `COPY` préserve les mtimes du contexte
+# (un checkout git ou une archive produit des dates souvent ANTÉRIEURES à
+# l'artefact compilé à l'étape 1). Cargo décide de la fraîcheur en comparant
+# ces mtimes au fingerprint de l'étape 1 : il jugeait alors la 2ᵉ compilation
+# « fraîche », ne recompilait rien, et `/src/target/release/krakenctl` restait
+# le binaire factice `fn main() {}` (muet, code 0, aucune sortie) — l'image
+# déployée contenait donc un krakenctl inopérant. On force ici des mtimes
+# strictement postérieurs à l'artefact du stub : la recompilation devient
+# inconditionnelle, quel que soit l'âge des sources dans le contexte.
+RUN find src -name '*.rs' -exec touch {} + \
+    && cargo build --release --locked \
+    && cargo test --release --locked \
+    && ./target/release/krakenctl --self-test > /tmp/krakenctl-selftest.txt 2>&1 \
+    && cat /tmp/krakenctl-selftest.txt \
+    && grep -q "krakenctl self-test: OK (" /tmp/krakenctl-selftest.txt
 
 # ── Étage 2 : image finale ──────────────────────────────────────────────
 FROM python:3.11-slim
@@ -31,7 +44,13 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
 # Binaire natif de l'écran LCD (substitution de liquidctl quand il est présent).
 COPY --from=krakenctl /src/target/release/krakenctl /usr/local/bin/krakenctl
-# Auto-test des fonctions pures : valide le binaire dans l'image finale.
-RUN krakenctl --self-test
+# Garde-fou BLOQUANT : `krakenctl --self-test` doit réussir ET imprimer son
+# verdict. Un binaire factice (`fn main() {}`) sort en code 0 sans rien écrire :
+# le seul code de retour ne prouve donc rien, d'où le `grep` sur la sortie
+# (« krakenctl self-test: OK (25/25 vérifications) »).
+RUN krakenctl --self-test > /tmp/krakenctl-selftest.txt 2>&1 \
+    && cat /tmp/krakenctl-selftest.txt \
+    && grep -q "krakenctl self-test: OK (" /tmp/krakenctl-selftest.txt \
+    && rm -f /tmp/krakenctl-selftest.txt
 RUN mkdir -p /root/.config/ballistix
 CMD ["python", "-m", "ballistix.server"]

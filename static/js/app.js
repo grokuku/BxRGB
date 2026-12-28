@@ -817,10 +817,16 @@ async function refreshKraken() {
     }
     setKrakenControls(true);
   } else {
+    // La cause réelle remontée par le serveur (binaire muet, erreur HID,
+    // hidraw non pris en charge…) est affichée avant le message générique,
+    // comme dans le bandeau « statut illisible » (appendKrakenStatusDiagnostic).
+    const cause = data.error
+      ? `⚠ <strong>Cause :</strong> ${escapeHtml(String(data.error))}<br>`
+      : '';
     statusEl.innerHTML = `
       <div class="kraken-status-error">
         ⚠ <strong>Aucun périphérique NZXT détecté.</strong><br>
-        Vérifiez que le Kraken est branché, que la règle udev est en place et relancez une détection.<br>
+        ${cause}Vérifiez que le Kraken est branché, que la règle udev est en place et relancez une détection.<br>
         <code style="font-size:0.8rem;">liquidctl list</code>
       </div>`;
     if (badgeEl) { badgeEl.textContent = 'Non détecté'; badgeEl.className = 'badge err'; }

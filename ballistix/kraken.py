@@ -51,6 +51,28 @@ def _detect_tool() -> str:
 
 
 LIQUIDCTL_CMD = _detect_tool()
+# Binaire de repli quand le binaire natif ne détecte rien (voir kraken_detect).
+FALLBACK_CMD = "liquidctl"
+# Bascule de session décidée par kraken_detect() : None = suivre LIQUIDCTL_CMD.
+_active_cmd_override = None
+
+
+def _active_cmd() -> str:
+    """Binaire réellement utilisé pour les commandes de l'écran LCD.
+
+    Vaut ``LIQUIDCTL_CMD`` tant que la détection n'a pas constaté que le
+    binaire natif était inopérant alors que ``liquidctl`` voit le Kraken
+    (binaire factice, PID non pris en charge, hidraw absent…).
+    """
+    return _active_cmd_override or LIQUIDCTL_CMD
+
+
+def _set_active_cmd(binary: str) -> None:
+    """Bascule la session sur ``binary`` (repli décidé par kraken_detect)."""
+    global _active_cmd_override
+    _active_cmd_override = binary
+
+
 NZXT_VENDOR_ID = "1e71"
 # Filtre --match : toutes les descriptions liquidctl des Kraken contiennent
 # « Kraken ». Le seul vendor (« NZXT ») matcherait aussi d'autres devices
@@ -635,14 +657,57 @@ def _normalize_options(options):
 # ── Détection ────────────────────────────────────────────────────────
 
 def kraken_available() -> bool:
-    """Vérifie si liquidctl est présent dans le PATH."""
-    return shutil.which(LIQUIDCTL_CMD) is not None
+    """Vérifie si l'outil de l'écran LCD (krakenctl ou liquidctl) est dans le PATH."""
+    return shutil.which(_active_cmd()) is not None
+
+
+def _parse_list_output(stdout: str):
+    """Lignes utiles de ``<outil> list`` + présence d'un Kraken NZXT."""
+    devices = [line.strip() for line in (stdout or "").splitlines() if line.strip()]
+    # Le vendor NZXT (1e71) est présent dans la sortie de liquidctl list
+    kraken_found = any(
+        NZXT_VENDOR_ID in line or "Kraken" in line or "NZXT" in line.upper()
+        for line in devices
+    )
+    return devices, kraken_found
+
+
+def _probe_device_list(binary: str) -> dict:
+    """Lance ``<binary> list`` et résume le résultat (aucune exception levée)."""
+    result = _run_cmd([binary, "list"])
+    devices, kraken_found = _parse_list_output(result["stdout"])
+    return {
+        "binary": binary,
+        # « exploitable » : commande réussie ET au moins une ligne de device.
+        "usable": bool(result["ok"]) and bool(devices),
+        "code": result["code"],
+        "devices": devices,
+        "kraken": kraken_found,
+        "stderr": result["stderr"],
+    }
+
+
+def _probe_reason(probe: dict) -> str:
+    """Explication lisible quand ``list`` n'a rien donné d'exploitable."""
+    if probe["stderr"]:
+        return probe["stderr"]
+    if probe["code"] != 0:
+        return f"{probe['binary']} list a échoué (code {probe['code']})"
+    # Code 0 sans la moindre ligne : symptôme d'un binaire inopérant
+    # (binaire factice de l'image, aucun hidraw exploitable…).
+    return (f"{probe['binary']} list n'a renvoyé aucun périphérique "
+            f"(code {probe['code']}, sortie vide)")
 
 
 def kraken_detect() -> dict:
     """Vérifie si un Kraken NZXT est présent sur le bus USB.
 
     Retourne {"available": bool, "devices": list, "error": str|None}.
+
+    Repli : si le binaire natif échoue (code != 0) ou ne renvoie rien (code 0
+    et sortie vide — le cas d'un binaire factice), on retente avec
+    ``liquidctl list``. Si liquidctl voit le Kraken, la session bascule sur
+    liquidctl pour tous les appels suivants (statut, LCD, luminosité…).
     """
     if not kraken_available():
         return {
@@ -651,20 +716,36 @@ def kraken_detect() -> dict:
             "error": "liquidctl n'est pas installé",
         }
 
-    result = _run_cmd([LIQUIDCTL_CMD, "list"])
-    if not result["ok"] and result["stderr"]:
-        return {"available": True, "devices": [], "error": result["stderr"]}
+    cmd = _active_cmd()
+    probe = _probe_device_list(cmd)
+    if not probe["usable"] and cmd != FALLBACK_CMD:
+        reason = _probe_reason(probe)
+        fallback = _probe_device_list(FALLBACK_CMD)
+        if fallback["kraken"]:
+            _logger.warning(
+                "détection : %s inopérant (%s) — repli sur %s pour la session",
+                cmd, reason, FALLBACK_CMD)
+            _set_active_cmd(FALLBACK_CMD)
+            probe = fallback
+        elif fallback["usable"]:
+            probe = fallback
+        else:
+            # Les deux outils sont muets : on remonte les deux raisons.
+            both = f"{reason} ; repli {FALLBACK_CMD} : {_probe_reason(fallback)}"
+            _logger.warning("détection impossible : %s", both)
+            return {"available": True, "devices": [], "error": both}
 
-    devices = [line.strip() for line in result["stdout"].splitlines() if line.strip()]
-    # Le vendor NZXT (1e71) est présent dans la sortie de liquidctl list
-    kraken_found = any(
-        NZXT_VENDOR_ID in line or "Kraken" in line or "NZXT" in line.upper()
-        for line in devices
-    )
+    if not probe["usable"]:
+        return {
+            "available": True,
+            "devices": [],
+            "error": _probe_reason(probe),
+        }
     return {
         "available": True,
-        "devices": devices,
-        "error": None if kraken_found else "Aucun périphérique NZXT détecté",
+        "devices": probe["devices"],
+        "error": None if probe["kraken"]
+        else "Aucun périphérique NZXT détecté",
     }
 
 
@@ -861,7 +942,7 @@ _json_status_probe = None
 
 def _status_command(use_json: bool):
     """Commande `liquidctl status` (JSON ou texte), filtre Kraken inclus."""
-    args = [LIQUIDCTL_CMD, "--match", KRAKEN_MATCH, "status"]
+    args = [_active_cmd(), "--match", KRAKEN_MATCH, "status"]
     if use_json:
         args.append("--json")
     return args
@@ -950,7 +1031,7 @@ def kraken_status() -> dict:
 
 def kraken_initialize() -> dict:
     """Initialise le Kraken (requis après chaque boot à froid)."""
-    result = _run_cmd([LIQUIDCTL_CMD, "--match", KRAKEN_MATCH, "initialize", "all"])
+    result = _run_cmd([_active_cmd(), "--match", KRAKEN_MATCH, "initialize", "all"])
     return {
         "ok": result["ok"],
         "message": result["stdout"] or result["stderr"] or "Initialisation terminée",
@@ -967,7 +1048,7 @@ def kraken_set_lcd_mode(mode: str) -> dict:
     if mode not in valid:
         return {"ok": False, "error": f"Mode LCD invalide : {mode}"}
 
-    result = _run_cmd([LIQUIDCTL_CMD, "--match", KRAKEN_MATCH,
+    result = _run_cmd([_active_cmd(), "--match", KRAKEN_MATCH,
                        "set", "lcd", "screen", mode])
     if result["ok"]:
         kraken_update_settings(lcd={"mode": mode})
@@ -990,8 +1071,8 @@ def kraken_set_lcd_image(image_path: str, animated: bool = False) -> dict:
         return {"ok": False, "error": f"Fichier introuvable : {image_path}"}
 
     action = "gif" if animated else "static"
-    binary = LIQUIDCTL_CMD
-    if animated and binary != "liquidctl":
+    binary = _active_cmd()
+    if animated and binary != FALLBACK_CMD:
         # Le binaire natif ne ré-encode pas les GIF animés (il répondrait
         # code 4) : appel direct à liquidctl, qui le fait via Pillow.
         binary = "liquidctl"
@@ -1017,7 +1098,7 @@ def kraken_set_lcd_brightness(value: int) -> dict:
     except (TypeError, ValueError):
         return {"ok": False, "error": f"Luminosité invalide : {value}"}
 
-    result = _run_cmd([LIQUIDCTL_CMD, "--match", KRAKEN_MATCH,
+    result = _run_cmd([_active_cmd(), "--match", KRAKEN_MATCH,
                        "set", "lcd", "screen", "brightness", str(value)])
     if result["ok"]:
         kraken_update_settings(lcd={"brightness": value})
@@ -1038,7 +1119,7 @@ def kraken_set_lcd_orientation(value: int) -> dict:
     if value not in valid:
         return {"ok": False, "error": f"Orientation invalide (0/90/180/270) : {value}"}
 
-    result = _run_cmd([LIQUIDCTL_CMD, "--match", KRAKEN_MATCH,
+    result = _run_cmd([_active_cmd(), "--match", KRAKEN_MATCH,
                        "set", "lcd", "screen", "orientation", str(value)])
     if result["ok"]:
         kraken_update_settings(lcd={"orientation": value})

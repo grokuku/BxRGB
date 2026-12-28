@@ -91,10 +91,14 @@ def test_all_commands_are_still_built_with_the_selected_binary(monkeypatch):
 
     def fake_run(args, timeout=kraken.CMD_TIMEOUT):
         calls.append(args)
-        return {"ok": True, "code": 0, "stdout": "", "stderr": ""}
+        # krakenctl voit le Kraken : pas de repli déclenché par la détection.
+        stdout = ("Device #0: NZXT Kraken Z (Z53, Z63 or Z73)"
+                  if args[-1] == "list" else "")
+        return {"ok": True, "code": 0, "stdout": stdout, "stderr": ""}
 
     monkeypatch.setattr(kraken, "_run_cmd", fake_run)
     monkeypatch.setattr(kraken, "LIQUIDCTL_CMD", "krakenctl")
+    monkeypatch.setattr(kraken, "_active_cmd_override", None)
     monkeypatch.setattr(kraken, "kraken_available", lambda: True)
     monkeypatch.setattr(kraken, "kraken_update_settings", lambda **kw: None)
 
@@ -212,6 +216,108 @@ def test_missing_image_file_never_spawns_a_command(monkeypatch, tmp_path):
     result = kraken.kraken_set_lcd_image(str(tmp_path / "absent.png"))
     assert result["ok"] is False and "introuvable" in result["error"]
     assert calls == []
+
+
+# ═══════════════════════════════════════════════════════════════
+# 3 bis. Repli de détection : binaire natif muet (binaire factice)
+# ═══════════════════════════════════════════════════════════════
+
+KRAKEN_LIST = ("Device #0: NZXT Kraken Z (Z53, Z63 or Z73)"
+               "\nDevice #1: ASUS Aura LED Controller")
+
+
+def _detect_env(monkeypatch, fake_run, cmd="krakenctl"):
+    monkeypatch.setattr(kraken, "_run_cmd", fake_run)
+    monkeypatch.setattr(kraken, "LIQUIDCTL_CMD", cmd)
+    monkeypatch.setattr(kraken, "_active_cmd_override", None)
+    monkeypatch.setattr(kraken, "kraken_available", lambda: True)
+
+
+def test_mute_native_binary_falls_back_to_liquidctl(monkeypatch):
+    """krakenctl muet (code 0, sortie vide) → repli liquidctl et bascule."""
+    calls = []
+
+    def fake_run(args, timeout=kraken.CMD_TIMEOUT):
+        calls.append(args)
+        if args[0] == "krakenctl":
+            return {"ok": True, "code": 0, "stdout": "", "stderr": ""}
+        return {"ok": True, "code": 0, "stdout": KRAKEN_LIST, "stderr": ""}
+
+    _detect_env(monkeypatch, fake_run)
+    result = kraken.kraken_detect()
+
+    assert calls == [["krakenctl", "list"], ["liquidctl", "list"]]
+    assert result["available"] is True
+    assert result["error"] is None, "le Kraken est vu par liquidctl"
+    assert len(result["devices"]) == 2
+    # La bascule vaut pour la suite de la session (statut, LCD, luminosité…).
+    assert kraken._active_cmd() == "liquidctl"
+    monkeypatch.setattr(kraken, "kraken_update_settings", lambda **kw: None)
+    calls.clear()
+    kraken.kraken_initialize()
+    kraken.kraken_set_lcd_brightness(70)
+    assert [c[0] for c in calls] == ["liquidctl", "liquidctl"]
+
+
+def test_native_binary_failure_also_triggers_the_fallback(monkeypatch):
+    """Une erreur (code != 0) du binaire natif déclenche aussi le repli."""
+    calls = []
+
+    def fake_run(args, timeout=kraken.CMD_TIMEOUT):
+        calls.append(args)
+        if args[0] == "krakenctl":
+            return {"ok": False, "code": 3, "stdout": "",
+                    "stderr": "device occupé"}
+        return {"ok": True, "code": 0, "stdout": KRAKEN_LIST, "stderr": ""}
+
+    _detect_env(monkeypatch, fake_run)
+    result = kraken.kraken_detect()
+    assert result["error"] is None
+    assert kraken._active_cmd() == "liquidctl"
+
+
+def test_no_switch_when_liquidctl_sees_no_kraken(monkeypatch):
+    """liquidctl voit un device non-NZXT : pas de bascule, message habituel."""
+    def fake_run(args, timeout=kraken.CMD_TIMEOUT):
+        if args[0] == "krakenctl":
+            return {"ok": True, "code": 0, "stdout": "", "stderr": ""}
+        return {"ok": True, "code": 0,
+                "stdout": "Device #1: ASUS Aura LED Controller", "stderr": ""}
+
+    _detect_env(monkeypatch, fake_run)
+    result = kraken.kraken_detect()
+    assert result["devices"] == ["Device #1: ASUS Aura LED Controller"]
+    assert result["error"] == "Aucun périphérique NZXT détecté"
+    assert kraken._active_cmd() == "krakenctl", "rien à basculer ici"
+
+
+def test_detection_explains_the_silent_failure(monkeypatch):
+    """Les deux outils muets : l'erreur dit « sortie vide », pas « pas de device »."""
+    def fake_run(args, timeout=kraken.CMD_TIMEOUT):
+        if args[0] == "krakenctl":
+            return {"ok": True, "code": 0, "stdout": "", "stderr": ""}
+        return {"ok": False, "code": -1, "stdout": "",
+                "stderr": "liquidctl introuvable dans le PATH"}
+
+    _detect_env(monkeypatch, fake_run)
+    result = kraken.kraken_detect()
+    assert result["available"] is True
+    assert result["devices"] == []
+    assert "sortie vide" in result["error"]
+    assert "liquidctl introuvable dans le PATH" in result["error"]
+
+
+def test_liquidctl_is_never_retried_against_itself(monkeypatch):
+    calls = []
+
+    def fake_run(args, timeout=kraken.CMD_TIMEOUT):
+        calls.append(args)
+        return {"ok": True, "code": 0, "stdout": "", "stderr": ""}
+
+    _detect_env(monkeypatch, fake_run, cmd="liquidctl")
+    result = kraken.kraken_detect()
+    assert calls == [["liquidctl", "list"]]
+    assert "sortie vide" in result["error"]
 
 
 # ═══════════════════════════════════════════════════════════════
