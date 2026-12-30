@@ -125,6 +125,25 @@ legacy (`status.legacy_firmware`, `status.firmware_note`).
 | `ERR BAD_VALUE` | valeur hors bornes, couleur malformée, direction inconnue, quota de LED dépassé (> 192), ou écriture EEPROM non confirmée (`SAVE`) |
 | `ERR TOO_LONG` | ligne > 95 caractères (ignorée jusqu'au `\n`) |
 
+⚠ **Un `ERR UNKNOWN_CMD` sur une commande VALIDE n'accuse pas le parseur** :
+c'est un **garbling du lien**. FastLED coupe les interruptions pendant tout le
+bit-bang d'une bande (~30 µs/LED, ~2,2 ms pour les 4 canaux câblés) et le
+tampon RX de l'ATmega328P ne fait que 2 octets : un octet reçu pendant un
+`show()` est perdu, la ligne arrive tronquée (`CH 2 RIGHT 41`) et le firmware
+répond `ERR UNKNOWN_CMD`. Symptôme type : `CODI6 : CH 2 BRIGHT 41 → ERR
+UNKNOWN_CMD` alors que les effets précédents sont bien appliqués (la poussée
+s'arrête sur la première ligne refusée). Deux garde-fous : fenêtre de silence
+de 5 ms avant chaque rendu (firmware) + reprise unique d'une ligne refusée
+(daemon, `ballistix/codi6.py:_run_commands`). Voir
+`firmware/codi6/README.md` § « Fiabilité du lien ».
+
+⚠ **L'incandescence qui clignote vite n'est pas un problème de vitesse** :
+le scintillement était piloté par le **numéro de trame**
+(`sin8((fxFrame << 7) + h3)`), donc une onde carrée à la moitié de la cadence
+des trames (12,5 Hz à 25 i/s) — **y compris à `speed = 0`**. Le temps des
+effets sort désormais uniquement de `fxPhase[c]` (deux ondes lentes ~2,3 s /
+~4,6 s + scintillement doux ~1,5 s à 10 %) et `speed = 0` gèle l'image.
+
 ## 3. Flash du firmware
 
 `POST /api/codi6/firmware/flash` (ou le bouton « Installer le firmware ») :

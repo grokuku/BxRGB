@@ -687,6 +687,66 @@ def test_push_channel_only_sends_differences(monkeypatch, attached):
     assert third["sent"] == ["CH 2 SPEED 10"]
 
 
+def test_run_commands_replays_a_garbled_line_once(monkeypatch):
+    """Une ligne garbled par le lien est rejouée UNE fois avant l'échec.
+
+    FastLED coupe les interruptions pendant tout le bit-bang d'une bande
+    (~30 µs/LED) et l'ATmega328P n'a qu'un tampon RX de 2 octets : un octet
+    reçu pendant un `show()` est perdu, la ligne arrive tronquée et le
+    firmware répond ``ERR UNKNOWN_CMD`` à une commande valable (symptôme
+    relevé sur le boîtier : ``CH 2 BRIGHT 41 → ERR UNKNOWN_CMD``).
+    """
+    calls = []
+
+    def fake_send(command):
+        calls.append(command)
+        if len(calls) == 1:                     # 1re tentative : garbled
+            return {"ok": False, "ack": "ERR UNKNOWN_CMD",
+                    "error": "ERR UNKNOWN_CMD"}
+        return {"ok": True, "ack": "OK CH 2 BRIGHT 41", "error": None}
+
+    monkeypatch.setattr(codi6, "_send", fake_send)
+    result = codi6._run_commands(["CH 2 BRIGHT 41"])
+    assert result["ok"] is True
+    assert result["errors"] == []
+    assert result["retried"] == ["CH 2 BRIGHT 41"]
+    assert calls == ["CH 2 BRIGHT 41", "CH 2 BRIGHT 41"]
+
+
+def test_run_commands_reports_a_real_refusal_without_looping(monkeypatch):
+    """Un refus RÉEL est déterministe : une seule reprise, puis l'erreur."""
+    calls = []
+
+    def fake_send(command):
+        calls.append(command)
+        return {"ok": False, "ack": "ERR BAD_VALUE", "error": "ERR BAD_VALUE"}
+
+    monkeypatch.setattr(codi6, "_send", fake_send)
+    result = codi6._run_commands(["CH 1 LEDS 90", "CH 1 ANIM scroll"])
+    assert result["ok"] is False
+    assert result["errors"] == ["CH 1 LEDS 90 → ERR BAD_VALUE"]
+    # Deux envois pour la ligne refusée (original + reprise), pas plus,
+    # et la suite de la liste n'est jamais partie.
+    assert calls == ["CH 1 LEDS 90", "CH 1 LEDS 90"]
+    assert result["sent"] == ["CH 1 LEDS 90", "CH 1 LEDS 90"]
+
+
+def test_run_commands_does_not_replay_a_timeout(monkeypatch):
+    """Un MCU muet / un port fermé n'est pas un garbling : pas de reprise."""
+    calls = []
+
+    def fake_send(command):
+        calls.append(command)
+        return {"ok": False, "ack": "",
+                "error": "aucune réponse (timeout ACK)"}
+
+    monkeypatch.setattr(codi6, "_send", fake_send)
+    result = codi6._run_commands(["CH 2 BRIGHT 41"])
+    assert result["ok"] is False
+    assert result["retried"] == []
+    assert calls == ["CH 2 BRIGHT 41"]
+
+
 def test_push_channel_out_of_board_range(attached):
     """Canal 0 ou 7 : le firmware ne les connaît pas (1..6)."""
     result = codi6.codi6_push_channel(7, {"leds": 10})

@@ -99,15 +99,15 @@ arduino-cli compile --fqbn arduino:avr:uno \
 | `static CRGB leds[192]` | 576 o | UN seul tampon (quota partagé) |
 | `char lineBuf[96]` | 96 o | buffer de ligne (95 car. + NUL) |
 | `ChannelConfig channels[6]` | 78 o | 13 o par canal (anim + palette + depth) |
-| `fxPhase[6]` + `fxFrame` | 13 o | PAR CANAL + une base de temps en lecture seule |
+| `fxPhase[6]` + `lastSerialAt` | 16 o | PAR CANAL (12 o) + horodatage du dernier octet reçu (4 o) — **plus aucune base de temps globale** (l'ancien `fxFrame` a été supprimé) |
 | `fxDirty`/`slices` | ~16 o | |
 | Serial (HardwareSerial) + Wire | ~157 o | objet `Serial` |
 | tables virtuelles FastLED (6 contrôleurs + Serial) | ~220 o | **omis de la 1ʳᵉ estimation** |
-| **total MESURÉ** | **1 500 o** | soit **73 %** des 2 048 o |
+| **total MESURÉ** | **1 503 o** | soit **73 %** des 2 048 o |
 
 Mesure réelle (`arduino-cli 1.0.4`, `arduino:avr 1.8.8`, `FastLED 3.3.3`,
-`--fqbn arduino:avr:uno`) : **17 816 o de flash (55 %)** et **1 500 o de RAM
-(73 %)**, soit **548 o de pile disponible**.
+`--fqbn arduino:avr:uno`) : **17 874 o de flash (55 %)** et **1 503 o de RAM
+(73 %)**, soit **545 o de pile disponible**.
 
 > La refonte « palette × animation » (firmware 2.0.0) a **supprimé** : la table
 > de chaleur `fxHeat[90]` (−90 o), la `CRGBPalette16` (−48 o, arrêts désormais
@@ -115,7 +115,9 @@ Mesure réelle (`arduino-cli 1.0.4`, `arduino:avr 1.8.8`, `FastLED 3.3.3`,
 > prix de +12 o sur `ChannelConfig` (11 → 13 o/canal). Mesuré après refonte :
 > **1 500 o** contre 1 553 o avant (le solde est plus faible que les −150 o
 > théoriques : les nouvelles chaînes de `STATE` et les tables du hash occupent
-> un peu de place).
+> un peu de place). La correction de l'incandescence ajoute 3 o nets
+> (`fxFrame` supprimé, `lastSerialAt` de 4 o ajouté) : **1 503 o** et
+> **17 874 o** de flash.
 >
 > Aucune table d'animation n'est partagée entre canaux : deux canaux en
 > `incandescence` ne se marchent plus dessus (l'ancienne limite documentée de
@@ -199,7 +201,7 @@ renvoie l'identifiant numérique.
 | 0 | `off` | canal noir |
 | 1 | `static` | la palette déployée sur la bande, sans temps |
 | 2 | `pulse` | sinusoïde sur toute la bande (plancher = `depth`) |
-| 3 | `incandescence` | par LED : 2 ondes désynchronisées + scintillement ~12 Hz, teinté par la palette |
+| 3 | `incandescence` | par LED : 2 ondes lentes désynchronisées + scintillement doux, teinté par la palette |
 | 4 | `scroll` | la palette défile (`fwd`, `rev` ou `bounce` = aller-retour) |
 
 | id | palette | couleurs lues |
@@ -234,6 +236,39 @@ automatiquement quand le firmware annonce une version < 2.0.0.
 | `ERR BAD_CH` | canal hors 1..6 (ou non numérique) |
 | `ERR BAD_VALUE` | valeur hors bornes, couleur malformée, direction inconnue, **quota de LED dépassé**, ou écriture EEPROM non confirmée par le CRC |
 | `ERR TOO_LONG` | ligne > 95 caractères (ignorée jusqu'au `\n` suivant) |
+
+### ⚠ Fiabilité du lien : pourquoi une commande VALIDE peut répondre `ERR UNKNOWN_CMD`
+
+FastLED 3.3.3 sur AVR coupe les interruptions pendant **tout** le bit-bang
+d'une bande (`platforms/avr/clockless_trinket.h` : `cli()` … `sei()`,
+`FASTLED_ALLOW_INTERRUPTS` vaut `0` par défaut) : ~30 µs par LED, soit
+0,54 ms pour les 18 LED d'un canal et **~2,2 ms pour les 4 canaux câblés**.
+Or l'ATmega328P n'a qu'un **tampon RX de 2 octets** et, à 115200 bauds, il
+arrive un octet toutes les 87 µs : **tout octet reçu pendant un `show()` est
+perdu**. La ligne en vol arrive tronquée (« `CH 2 RIGHT 41` ») et le parseur
+répond `ERR UNKNOWN_CMD` à une commande parfaitement valide — symptôme relevé
+sur le boîtier : `CH 2 BRIGHT 41 → ERR UNKNOWN_CMD`, alors que le parseur
+accepte `BRIGHT` (voir la table des commandes ci-dessus).
+
+Deux garde-fous, l'un dans le firmware, l'autre dans le daemon :
+
+1. **firmware — fenêtre de silence (`codi6.ino:CODI6_QUIET_MS`, 5 ms)** :
+   `readSerial()` horodate chaque octet reçu (`lastSerialAt`) et `loop()`
+   n'entreprend un rendu que si le lien est silencieux depuis au moins
+   5 ms. Une rafale de commandes (une ligne toutes les ~1 ms) ne coïncide
+   donc plus avec un `show()`. La règle historique (« tant qu'un octet est
+   disponible ou qu'une ligne s'accumule, on saute le rendu ») ne suffisait
+   pas : elle ne voit pas une trame qui **commence** pendant le rendu.
+2. **daemon — reprise unique (`ballistix/codi6.py:_run_commands`)** : une
+   ligne qui reçoit un `ERR` est **rejouée une fois** (un refus réel est
+   déterministe : la seconde réponse est la même et c'est elle qui est
+   rapportée). Cela couvre la trame qui commence pile au début d'un rendu,
+   que le firmware ne peut pas anticiper. Un silence (timeout) ou un port
+   fermé n'est **pas** rejoué.
+
+Mesures : la fenêtre d'aveuglement d'un rendu est de 2,2 ms sur une période
+de 40 ms à 25 i/s, soit **~5 % de risque de garbling par ligne** — assez pour
+qu'au moins une ligne d'une poussée complète (~40 lignes) tombe dedans.
 
 ### Format de `STATE` (v2)
 
@@ -344,13 +379,19 @@ de l'animation (0..255). `depth` (0..100) donne `low = depth · 255 / 100` :
 ### Animations
 
 - **`incandescence`** (l'effet des barrettes de RAM) — par LED, **deux ondes
-  sinusoïdales désynchronisées** (phases et vitesses distinctes) plus un
-  **scintillement ~12 Hz** (`sin8` d'une phase qui avance d'un demi-cycle par
-  trame à 25 i/s). Phase, amplitude et scintillement sortent d'un **hash
-  déterministe de (index de LED, numéro de canal)** : **0 octet de table**,
-  aucune LED en phase avec sa voisine, aucune bande noire. L'effet est
-  **teinté par la palette** (`uni` = une braise, `degrade` = braise qui change
-  de couleur le long de la bande, `feu` = l'incandescence chaude classique).
+  sinusoïdales lentes et désynchronisées** (périodes `P` et `2·P`, phases
+  tirées du hash) plus un **scintillement doux** (période `2·P/3`, **10 %** du
+  mélange). À `speed = 50` et 25 i/s : `P ≈ 2,3 s`, `2·P ≈ 4,6 s`,
+  scintillement `≈ 1,5 s` — le registre des barrettes de RAM (`cycle_seconds`
+  ≈ 2 s). **Aucune de ces trois horloges ne dépend du numéro de trame** : la
+  cadence des trames (25 i/s) ne peut donc pas apparaître dans la lumière (un
+  scintillement piloté par le compteur de trames clignotait à 12,5 Hz, y
+  compris à `speed = 0`). Phase, amplitude et scintillement sortent d'un
+  **hash déterministe de (index de LED, numéro de canal)** : **0 octet de
+  table**, aucune LED en phase avec sa voisine, aucune bande noire (le
+  plancher est `depth`). L'effet est **teinté par la palette** (`uni` = une
+  braise, `degrade` = braise qui change de couleur le long de la bande,
+  `feu` = l'incandescence chaude classique).
 - **`scroll`** — la palette défile : `fwd` (u − t), `rev` (u + t) et
   `bounce` (aller-retour par **complément à 1** de la phase sur la seconde
   moitié du cycle, sans division).
@@ -361,6 +402,8 @@ de l'animation (0..255). `depth` (0..100) donne `low = depth · 255 / 100` :
 Incrément de phase par trame (`fxPhase[c]`, 16 bits, **un par canal**) :
 `64..1024` pour `scroll`, `16..128` pour `pulse`/`incandescence`, selon
 `speed` (0..100) — `GLOBAL FPS` règle la cadence **et** la vitesse ressentie.
+**`speed = 0` ⇒ incrément NUL** : l'image est figée sur place (elle garde sa
+répartition par LED, elle ne s'éteint pas).
 
 ### Ce que la refonte a supprimé
 
@@ -372,7 +415,9 @@ Incrément de phase par trame (`fxPhase[c]`, 16 bits, **un par canal**) :
 - `effectsResetSlice()` : il n'y a plus de table partagée à effacer.
 
 **Aucun état d'animation n'est partagé entre canaux** : `fxPhase[c]` est par
-canal et `fxFrame` n'est qu'une base de temps en lecture seule.
+canal et il n'existe **aucune autre base de temps** (le compteur de trames
+`fxFrame` et `effectsTick()` ont été supprimés : un temps dérivé du numéro de
+trame fait forcément apparaître la cadence de trame dans la lumière).
 
 La luminosité (`0..100`) est appliquée par canal après le rendu
 (`nscale8_video`, pour ne pas s'éteindre complètement aux faibles valeurs).

@@ -2252,11 +2252,15 @@ function codi6LedColor(ch, index, count) {
     const h1 = codi6Hash01(index, Number(ch.id), 0x11);
     const h2 = codi6Hash01(index, Number(ch.id), 0x53);
     const h3 = codi6Hash01(index, Number(ch.id), 0x9B);
+    // Miroir de effects.h : deux ondes LENTES (périodes P et 2P, donc
+    // 0,5·t pour la seconde) + un scintillement doux (période 2P/3, donc
+    // 1,5·t) à 10 %. Aucune horloge liée au numéro de trame : la cadence
+    // des trames ne doit jamais apparaître dans la lumière.
     const w1 = 0.5 + 0.5 * Math.sin(2 * Math.PI * (t + h1));
-    const w2 = 0.5 + 0.5 * Math.sin(2 * Math.PI * (2 * t + h2));
+    const w2 = 0.5 + 0.5 * Math.sin(2 * Math.PI * (0.5 * t + h2));
     let m = (w1 + w2) / 2;
-    const flicker = 0.5 + 0.5 * Math.sin(2 * Math.PI * (0.5 + h3));
-    m = m * 0.8 + flicker * 0.2;
+    const shimmer = 0.5 + 0.5 * Math.sin(2 * Math.PI * (1.5 * t + h3));
+    m = m * 0.9 + shimmer * 0.1;
     a = depth + (1 - depth) * m;
   } else if (anim === 'scroll') {
     a = 1 - depth * v;          // traîne : la queue s'éteint avec depth

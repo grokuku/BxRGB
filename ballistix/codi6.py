@@ -670,18 +670,43 @@ def _run_commands(commands: List[str]) -> dict:
     S'arrêter au premier échec est volontaire : la suite serait de toute
     façon rejetée (port fermé, device muet) et marteler le port ne fait
     qu'empirer les collisions avec le rendu du MCU.
+
+    **Reprise unique d'une ligne refusée.** Une ligne peut être GARBLÉE sur
+    le lien : FastLED coupe les interruptions pendant tout le bit-bang
+    d'une bande (~30 µs/LED, soit ~2,2 ms pour les 4 canaux câblés) et le
+    tampon RX de l'ATmega328P ne fait que 2 octets — un octet reçu pendant
+    un ``show()`` est perdu, et le firmware répond alors ``ERR
+    UNKNOWN_CMD``/``BAD_VALUE``/``BAD_CH`` à une commande valide (symptôme
+    relevé sur le boîtier : ``CH 2 BRIGHT 41 → ERR UNKNOWN_CMD``). Un refus
+    RÉEL est déterministe : la seconde réponse est la même et c'est elle
+    qui est rapportée. Une seule reprise par ligne — jamais de boucle — et
+    seulement quand le firmware a RÉPONDU (un silence ou un port fermé
+    n'est pas un garbling : pas de reprise).
+
+    Returns:
+        ``{"ok", "sent", "errors", "retried"}``.
     """
     sent: List[str] = []
     errors: List[str] = []
+    retried: List[str] = []
     ok = True
     for command in commands:
         result = _send(command)
         sent.append(command)
+        if not result.get("ok") and (result.get("ack") or ""):
+            # Le firmware a répondu ERR : ligne probablement tronquée par
+            # le lien ⇒ une seule reprise avant de déclarer l'échec.
+            _logger.warning(
+                "codi6 : ligne rejouée après %s : %s",
+                result.get("ack") or result.get("error"), command)
+            retried.append(command)
+            result = _send(command)
+            sent.append(command)
         if not result.get("ok"):
             ok = False
             errors.append(f"{command} → {result.get('error') or 'échec'}")
             break
-    return {"ok": ok, "sent": sent, "errors": errors}
+    return {"ok": ok, "sent": sent, "errors": errors, "retried": retried}
 
 
 # ═══════════════════════════════════════════════════════════════════

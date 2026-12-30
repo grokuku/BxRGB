@@ -109,7 +109,6 @@ void showChannel(uint8_t c) {
 // Rend et pousse les canaux utiles.
 void renderAndShow() {
   refreshSlices();
-  effectsTick();
   for (uint8_t c = 0; c < MAX_CHANNELS; c++) {
     const uint8_t n = channels[c].leds;
     if (n == 0) {
@@ -131,6 +130,25 @@ static char lineBuf[CODI6_LINE_BUF];
 static uint8_t lineLen = 0;
 static bool lineOverlong = false;
 static uint32_t lastFrame = 0;
+
+// ── Fenêtre de silence exigée avant un rendu ───────────────────────
+// FastLED 3.3.3 sur AVR coupe les interruptions pendant TOUT le bit-bang
+// d'une bande (platforms/avr/clockless_trinket.h : cli() … sei(),
+// FASTLED_ALLOW_INTERRUPTS vaut 0 par défaut) : ~30 µs par LED, soit
+// 0,54 ms pour les 18 LED d'un canal et ~2,2 ms pour les 4 canaux câblés.
+// Or l'ATmega328P n'a qu'un tampon RX de 2 octets et, à 115200 bauds, il
+// arrive un octet toutes les 87 µs : tout octet reçu pendant un `show()`
+// est PERDU. La ligne en cours devient par exemple « CH 2 RIGHT 41 » et le
+// parseur répond ERR UNKNOWN_CMD à une commande parfaitement valide
+// (symptôme relevé sur le boîtier : `CH 2 BRIGHT 41 → ERR UNKNOWN_CMD`).
+//
+// Règle : on ne lance un rendu que si le lien est SILENCIEUX depuis au
+// moins CODI6_QUIET_MS. Une rafale de commandes (une ligne toutes les
+// ~1 ms) ne coïncide donc jamais avec un show(). Ce n'est pas une preuve
+// contre la trame qui commence PILE au début d'un rendu : c'est le rôle de
+// la reprise unique côté daemon (ballistix/codi6.py:_run_commands).
+#define CODI6_QUIET_MS 5
+static uint32_t lastSerialAt = 0;
 
 // ── Utilitaires d'analyse ──────────────────────────────────────────
 
@@ -602,6 +620,9 @@ void readSerial() {
     if (ch < 0) {
       break;
     }
+    // Trace de l'activité du lien : c'est elle qui interdit un show()
+    // pendant qu'une ligne est en vol (cf. CODI6_QUIET_MS).
+    lastSerialAt = millis();
     if (ch == '\n' || ch == '\r') {
       if (lineOverlong) {
         Serial.println(F("ERR TOO_LONG"));
@@ -662,19 +683,25 @@ void setup() {
     fxDirty[c] = 1;
   }
   lastFrame = millis();
+  lastSerialAt = millis();
 }
 
 // ── loop ───────────────────────────────────────────────────────────
 void loop() {
   readSerial();
 
-  // Fiabilité du lien : FastLED coupe les interruptions ~30 µs par LED
-  // (~1,3 ms pour 44 LEDs). À 115200 bauds (87 µs/octet) on perdrait des
-  // octets si le rendu tombait pendant une rafale. Règle : tant qu'un
-  // octet est disponible ou qu'une ligne est en cours d'accumulation, on
-  // saute le rendu de cette itération — les octets arrivent donc toujours
-  // pendant une fenêtre calme.
+  // Fiabilité du lien : FastLED coupe les interruptions ~30 µs par LED.
+  // À 115200 bauds (87 µs/octet) et avec un tampon RX matériel de
+  // 2 octets, tout octet reçu pendant un `show()` est perdu. Deux règles :
+  //   1. tant qu'un octet est disponible ou qu'une ligne est en cours
+  //      d'accumulation, on saute le rendu ;
+  //   2. on exige en plus CODI6_QUIET_MS de silence depuis le dernier
+  //      octet reçu — c'est cette seconde règle qui couvre le cas où la
+  //      trame arrive PENDANT le rendu (la première ne voit rien venir).
   if (Serial.available() > 0 || lineLen > 0) {
+    return;
+  }
+  if ((uint32_t)(millis() - lastSerialAt) < CODI6_QUIET_MS) {
     return;
   }
 

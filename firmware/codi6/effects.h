@@ -27,9 +27,11 @@
 //     sa propre vie (jamais deux LEDs en phase).
 //
 // Bilan SRAM : −90 (fxHeat) −48 (palette) −12 (fxRng) +12 (ChannelConfig
-// passe de 11 à 13 o/canal) ≈ −138 o. Aucun état d'animation n'est
-// partagé entre canaux : `fxPhase[c]` est PAR CANAL, `fxFrame` n'est
-// qu'une base de temps en lecture seule.
+// passe de 11 à 13 o/canal) −1 (fxFrame supprimé) ≈ −139 o. Aucun état
+// d'animation n'est partagé entre canaux : `fxPhase[c]` est PAR CANAL et
+// il n'existe AUCUNE autre base de temps (ni compteur de trames, ni
+// horloge globale) — c'est ce qui garantit qu'aucune cadence de trame ne
+// peut fuiter dans la lumière.
 //
 // Chaque canal reçoit sa TRANCHE : `out = leds + offset`, `n = leds du
 // canal` (offset = somme des leds des canaux précédents). Les fonctions
@@ -43,11 +45,16 @@
 
 // ── État d'animation : PAR CANAL, aucune table partagée ────────────
 // Phase 16 bits par canal (12 o) — l'incrément par trame est un uint16_t
-// (64..1024 pour `scroll`, 16..128 pour `pulse`/`incandescence`).
+// (64..1024 pour `scroll`, 16..128 pour `pulse`/`incandescence`, 0 à
+// l'arrêt : `speed = 0` = image FIGÉE).
+//
+// TOUT le temps des effets sort de CETTE phase : il n'y a plus de
+// compteur de trames global. C'était un défaut de fond — un temps
+// dérivé du NUMÉRO DE TRAME fait forcément apparaître la CADENCE DE
+// TRAME dans la lumière (voir `ANIM_INCANDESCENCE` : le scintillement
+// piloté par `fxFrame` clignotait à 12,5 Hz à 25 i/s, quelle que soit
+// la vitesse, y compris à `speed = 0`).
 static uint16_t fxPhase[MAX_CHANNELS];
-// Base de temps GLOBALE en lecture seule (scintillement ~12 Hz à 25 i/s).
-// Aucun canal ne la modifie : elle ne couple donc rien.
-static uint8_t fxFrame = 0;
 
 // Remise à zéro de l'état d'animation (au démarrage). Il n'y a PLUS de
 // table partagée à effacer : l'ancien `effectsResetSlice()` (qui effaçait
@@ -56,12 +63,6 @@ void effectsResetAll() {
   for (uint8_t c = 0; c < MAX_CHANNELS; c++) {
     fxPhase[c] = 0;
   }
-  fxFrame = 0;
-}
-
-// Avance la base de temps (appelée une fois par trame par renderAndShow).
-void effectsTick() {
-  fxFrame++;
 }
 
 // ── Arrêts de la palette « feu » : en PROGMEM (0 octet de SRAM) ────
@@ -135,7 +136,16 @@ static inline uint8_t fxHash(uint8_t i, uint8_t ch, uint8_t salt) {
 // ── Incréments de phase par trame (calibrés, sans division) ────────
 // `scroll` défile vite (64..1024), `pulse`/`incandescence` respirent
 // lentement (16..128).
+//
+// `speed = 0` → incrément NUL : l'image est figée (elle garde sa
+// répartition par LED, elle ne s'éteint pas). Sans ce cas particulier le
+// plancher `16 + …` faisait tourner l'onde en ~10 s même à l'arrêt, ce
+// que l'utilisateur ne peut pas distinguer d'une animation qui « bouge
+// encore ».
 static inline uint16_t fxIncrement(const ChannelConfig *cfg) {
+  if (cfg->speed == 0) {
+    return 0;
+  }
   if (cfg->anim == ANIM_SCROLL) {
     return (uint16_t)(64 + ((uint16_t)cfg->speed * 960) / 100);
   }
@@ -179,8 +189,18 @@ void effectRender(uint8_t ch, CRGB *out, uint16_t offset, uint8_t n) {
 
   // ── Animations temporelles : la phase avance d'un pas par trame ───
   fxPhase[ch] = (uint16_t)(fxPhase[ch] + fxIncrement(cfg));
-  // t = base de temps 8 bits : chaque pas d'incrément avance t de 1/16.
+  // Deux bases de temps 8 bits tirées de la MÊME phase 16 bits :
+  //   t  = phase / 16  → période P      (rapide)
+  //   ts = phase / 32  → période 2·P    (lente)
+  //   tm = phase / 16 + phase / 32 → période P/1,5 (scintillement doux)
+  // Les décalages de bits restent CONTINUS au bouclage des 16 bits :
+  // 65536/16 = 4096 et 65536/32 = 2048 sont tous deux multiples de 256,
+  // donc les trois phases 8 bits repassent par 0 sans saut — aucune
+  // discontinuité de phase, donc aucun « saut » de luminosité d'une trame
+  // à l'autre.
   const uint8_t t = (uint8_t)(fxPhase[ch] >> 4);
+  const uint8_t ts = (uint8_t)(fxPhase[ch] >> 5);
+  const uint8_t tm = (uint8_t)((fxPhase[ch] >> 4) + (fxPhase[ch] >> 5));
 
   // δu(t) : décalage de palette. Seul `scroll` en a un.
   uint8_t du = 0;
@@ -213,19 +233,27 @@ void effectRender(uint8_t ch, CRGB *out, uint16_t offset, uint8_t n) {
       }
       case ANIM_INCANDESCENCE: {
         // L'effet des barrettes de RAM : par LED, DEUX ondes sinusoïdales
-        // désynchronisées (phases et vitesses distinctes, tirées du hash)
-        // + un scintillement ~12 Hz (sin8 d'une phase qui avance d'un
-        // demi-cycle par trame à 25 i/s). Jamais deux LEDs en phase,
-        // jamais toute la bande noire : l'amplitude est bornée par `low`.
+        // LENTES et désynchronisées (phases et périodes distinctes,
+        // tirées du hash) + un scintillement doux. Aucune de ces trois
+        // horloges ne dépend du numéro de trame : la cadence de trame
+        // (25 i/s) ne peut donc JAMAIS se retrouver dans la lumière.
+        //
+        // Périodes à speed = 50 et 25 i/s (2 ondes + scintillement) :
+        //   w1  2,3 s   w2  4,6 s   scintillement 1,5 s (10 % du mélange)
+        // soit le registre des barrettes de RAM (cycle ≈ 2 s).
+        //
+        // Jamais deux LEDs en phase, jamais toute la bande noire :
+        // l'amplitude est bornée par `low` (depth).
         const uint8_t h1 = fxHash(i, ch, 0x11);
         const uint8_t h2 = fxHash(i, ch, 0x53);
         const uint8_t h3 = fxHash(i, ch, 0x9B);
         const uint8_t w1 = sin8((uint8_t)(t + h1));
-        const uint8_t w2 = sin8((uint8_t)((uint8_t)(t << 1) + h2));
+        const uint8_t w2 = sin8((uint8_t)(ts + h2));
         uint8_t m = (uint8_t)(((uint16_t)w1 + (uint16_t)w2) >> 1);
-        const uint8_t flicker = sin8((uint8_t)((uint8_t)(fxFrame << 7) + h3));
-        // m reste le moteur (80 %), le scintillement ajoute 20 %.
-        m = (uint8_t)(scale8(m, 204) + scale8(flicker, 51));
+        const uint8_t shimmer = sin8((uint8_t)(tm + h3));
+        // m reste le moteur (90 %), le scintillement ajoute 10 %
+        // (max 229 + 24 = 253 : aucun débordement).
+        m = (uint8_t)(scale8(m, 230) + scale8(shimmer, 25));
         a = lerp8by8(low, 255, m);
         break;
       }

@@ -4,17 +4,17 @@
   "sha256": null,
   "built_at": null,
   "built": false,
-  "ram_bytes": 1500,
+  "ram_bytes": 1503,
   "flash_bytes": null,
   "estimates": {
-    "ram_bytes": 1500,
+    "ram_bytes": 1503,
     "ram_limit": 2048,
-    "ram_budget_pct": 73.2,
-    "flash_bytes": 17816,
-    "flash_limit": 32768,
-    "flash_budget_pct": 54.4
+    "ram_budget_pct": 73.4,
+    "flash_bytes": 17874,
+    "flash_limit": 32256,
+    "flash_budget_pct": 55.4
   },
-  "source_sha256": "e27649948e6cd107ce807bcfed66f280512119cf318cb686fabb9e4937f58638",
+  "source_sha256": "24f19ea94d3de9a8584e9ce90624e41901fb0608041a1e056e5da86ac8d61ba8",
   "source": "firmware/codi6/codi6.ino",
   "board": "arduino:avr:uno",
   "mcu": "ATmega328P",
@@ -31,5 +31,5 @@
   "max_leds_per_channel": 90,
   "memory_model": "shared_quota",
   "protocol_version": "2.0.0",
-  "note": "sha256/built_at/flash_bytes restent null : le firmware n'a pas ete compile dans cet environnement (ni arduino-cli ni avr-gcc). Voir firmware/codi6/README.md."
+  "note": "sha256/built_at/flash_bytes restent null : le depot ne versionne pas de .hex (c'est l'etage codi6-firmware de l'image Docker qui compile et regenere ce fichier avec built:true). Les tailles de 'estimates' sont des mesures REELLES (arduino-cli 1.0.4, core arduino:avr 1.8.8, FastLED 3.3.3, fqbn arduino:avr:uno) : 17 874 o de flash (55,4 %) et 1 503 o de RAM (73,4 %), sous les garde-fous 89 % / 1 600 o. Voir firmware/codi6/README.md."
 }
