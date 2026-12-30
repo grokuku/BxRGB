@@ -164,9 +164,8 @@ function codi6DefaultSection() {
     anim: anim, palette: 'uni', colors: [[255, 80, 0], [255, 0, 0]],
     speed: 50, brightness: 60, direction: 'fwd', depth: 30,
   });
-  const labels = ['Ventilo 1', 'Ventilo 2', 'Ventilo 3',
-    'Façade Lian Li Lancool II', 'Connecteur 5 (non câblé)',
-    'Connecteur 6 (non câblé)'];
+  const labels = ['Connecteur 1', 'Connecteur 2', 'Connecteur 3',
+    'Connecteur 4', 'Connecteur 5', 'Connecteur 6'];
   const pins = [6, 5, 3, 9, null, null];
   const channels = labels.map((label, i) => ({
     id: i + 1, label: label, pin: pins[i], wired: i < 4,
@@ -241,6 +240,15 @@ function normalizeCodi6Mock(section) {
       depth: clamp(src2.depth, 0, 100, 30),
     };
   };
+  // Libellé : miroir de config.normalize_codi6_label (espaces normalisés,
+  // borne 48, repli sur le libellé par défaut du canal s'il est vide).
+  const labelMax = 48;
+  const normalizeLabel = (value, fb) => {
+    if (typeof value !== 'string') return fb;
+    const text = value.replace(/\s+/g, ' ').trim();
+    if (!text) return fb;
+    return text.slice(0, labelMax).trim() || fb;
+  };
   let remaining = quota;
   const channels = [];
   for (let id = 1; id <= 6; id++) {
@@ -253,7 +261,7 @@ function normalizeCodi6Mock(section) {
     remaining -= leds;
     channels.push({
       id: id,
-      label: typeof entry.label === 'string' && entry.label ? entry.label : fb.label,
+      label: normalizeLabel(entry.label, fb.label),
       pin: wired ? (entry.pin === undefined ? fb.pin : entry.pin) : null,
       wired: wired,
       leds: leds,

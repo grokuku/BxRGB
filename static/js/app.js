@@ -1797,6 +1797,8 @@ const CODI6_CHANNELS = 6;
 const CODI6_LEDS_MAX_DEFAULT = 90;
 const CODI6_QUOTA_DEFAULT = 192;
 const CODI6_LEDS_DEFAULT = 18;
+/** Longueur maximale d'un libellé de connecteur (miroir config.py). */
+const CODI6_LABEL_MAX = 48;
 /** Broches libres des connecteurs 5 et 6 côté boîtier (state.h : D10 / D11). */
 const CODI6_FREE_PINS = { 5: 10, 6: 11 };
 
@@ -1825,6 +1827,22 @@ function codi6PaletteLabel(id) {
 function codi6DirectionLabel(id) {
   const found = CODI6_DIRECTIONS.find((e) => e.id === id);
   return found ? found.label : String(id || 'fwd');
+}
+
+/** Libellé par défaut d'un connecteur (miroir config.py:DEFAULT_CONFIG). */
+function codi6DefaultLabel(id) {
+  return 'Connecteur ' + (Number(id) || '');
+}
+
+/** Normalise un libellé de connecteur (miroir config.normalize_codi6_label).
+ *  Espaces/retours à la ligne réduits à un seul espace, borné à
+ *  CODI6_LABEL_MAX, repli sur « Connecteur N » si vide. Jamais envoyé au MCU. */
+function codi6NormalizeLabel(value, id) {
+  const fallback = codi6DefaultLabel(id);
+  if (typeof value !== 'string') return fallback;
+  const text = value.replace(/\s+/g, ' ').trim();
+  if (!text) return fallback;
+  return text.slice(0, CODI6_LABEL_MAX).trim() || fallback;
 }
 
 /** Avertissement (non bloquant) : combinaison sans effet visible. */
@@ -1938,6 +1956,7 @@ function normalizeCodi6Section(section) {
     const wired = ch.wired === undefined ? false : !!ch.wired;
     channels.push({
       id,
+      label: codi6NormalizeLabel(ch.label, id),
       wired,
       leds: wired ? codi6ClampInt(ch.leds, 0, maxLeds, 0) : 0,
       effect: normalizeCodi6Effect(ch.effect),
@@ -1982,10 +2001,18 @@ function codi6ChannelHTML(ch) {
   const hasDepth = eff.anim === 'incandescence' || eff.anim === 'pulse'
     || eff.anim === 'scroll';
   const note = codi6CombinationNote(eff);
+  const label = codi6NormalizeLabel(ch.label, id);
   return `
     <div class="codi6-ch${ch.wired ? '' : ' idle'}" data-channel="${id}">
       <div class="codi6-ch-head">
-        <span class="codi6-ch-title">${id} · ${escapeHtml(ch.label || ('Connecteur ' + id))}</span>
+        <span class="codi6-ch-title">
+          <span class="codi6-ch-num">${id}</span>
+          <input class="codi6-ch-label" id="${pref}-label" type="text"
+                 maxlength="${CODI6_LABEL_MAX}" value="${escapeHtml(label)}"
+                 data-ch="${id}" data-codi6-label="${id}"
+                 aria-label="Nom du connecteur ${id}"
+                 title="Renommer ce connecteur (Entrée ou clic ailleurs pour valider)">
+        </span>
         <span class="codi6-ch-pin">${escapeHtml(pin)}</span>
         <button type="button" class="codi6-ch-action" data-ch="${id}" data-action="wired"
                 title="${ch.wired ? 'Déclarer ce connecteur non câblé (0 LED)' : 'Déclarer ce connecteur câblé'}">
@@ -2269,6 +2296,16 @@ function codi6LedColor(ch, index, count) {
   return color.map((c) => Math.round(Math.max(0, Math.min(255, c * a * bright))));
 }
 
+/** Tronque un texte pour qu'il tienne dans ``maxWidth`` (ellipse finale). */
+function codi6FitText(ctx, text, maxWidth) {
+  if (ctx.measureText(text).width <= maxWidth) return text;
+  let out = text;
+  while (out.length > 1 && ctx.measureText(out + '…').width > maxWidth) {
+    out = out.slice(0, -1);
+  }
+  return out + '…';
+}
+
 function codi6RenderPreview() {
   const canvas = document.getElementById('codi6-preview');
   if (!canvas || !canvas.getContext) return;
@@ -2285,16 +2322,21 @@ function codi6RenderPreview() {
   }
   const channels = codi6Settings.channels || [];
   const rows = channels.length || 1;
-  const padX = 28;
+  const padX = 112;                        // place pour « 1  Nom du connecteur »
   const usable = W - padX - 8;
   const rowH = H / rows;
   let total = 0;
   channels.forEach((ch, row) => {
     const cy = row * rowH + rowH / 2;
     ctx.fillStyle = 'rgba(180, 190, 220, 0.75)';
-    ctx.font = '11px ui-monospace, monospace';
+    ctx.font = '10px ui-monospace, monospace';
     ctx.textBaseline = 'middle';
     ctx.fillText(String(ch.id), 8, cy);
+    // Libellé du connecteur (suit le renommage : c'est le même état).
+    ctx.fillStyle = 'rgba(196, 206, 236, 0.62)';
+    ctx.font = '10px sans-serif';
+    ctx.fillText(codi6FitText(ctx, codi6NormalizeLabel(ch.label, ch.id),
+      padX - 26), 22, cy);
     const count = ch.wired ? codi6ClampInt(ch.leds, 0, 999, 0) : 0;
     total += count;
     if (count <= 0) {
@@ -2577,6 +2619,9 @@ async function codi6ApplyNow() {
   const payload = {
     channels: codi6Settings.channels.map((ch) => ({
       id: ch.id,
+      // ``label`` est purement « interface » : le serveur le mémorise mais
+      // n'envoie AUCUNE commande au boîtier (absent du protocole série).
+      label: codi6NormalizeLabel(ch.label, ch.id),
       wired: !!ch.wired,
       pin: ch.pin === undefined ? null : ch.pin,
       leds: ch.leds,
@@ -2627,6 +2672,9 @@ function codi6SetChannelField(chId, field, value) {
   const maxLeds = codi6ClampInt((codi6Settings.device || {}).max_leds_per_channel,
     1, CODI6_LEDS_MAX_DEFAULT, CODI6_LEDS_MAX_DEFAULT);
   switch (field) {
+    case 'label':
+      ch.label = codi6NormalizeLabel(value, chId);
+      break;
     case 'leds':
       ch.leds = ch.wired ? codi6ClampInt(value, 0, maxLeds, 0) : 0;
       codi6ApplyQuotaLocal();
@@ -2702,11 +2750,30 @@ function codi6ToggleWired(chId) {
 function codi6BindChannels() {
   const container = document.getElementById('codi6-channels');
   if (!container) return;
+  /* Libellé : validé sur blur / Entrée (pas à chaque frappe : évite de
+     « manger » l'espace en cours de saisie et le re-rendu du champ). */
+  const commitLabel = (el) => {
+    const chId = el.dataset ? el.dataset.codi6Label : null;
+    if (!chId) return;
+    const ch = codi6ChannelById(chId);
+    if (!ch) return;
+    const before = codi6NormalizeLabel(ch.label, chId);
+    codi6SetChannelField(chId, 'label', el.value);
+    const after = codi6NormalizeLabel(ch.label, chId);
+    el.value = after;                       // reflète la normalisation
+    if (after === before) return;           // rien de neuf → aucun POST
+    scheduleDirtyUpdate();
+    scheduleCodiApply();
+  };
   const onEdit = (event) => {
     const el = event.target;
     if (!el || !el.dataset) return;
     if (el.dataset.action === 'wired') {
       codi6ToggleWired(el.dataset.ch);
+      return;
+    }
+    if (el.dataset.codi6Label) {            // champ de renommage
+      if (event.type === 'change') commitLabel(el);
       return;
     }
     const field = el.dataset.field;
@@ -2719,6 +2786,24 @@ function codi6BindChannels() {
   };
   container.addEventListener('input', onEdit);
   container.addEventListener('change', onEdit);
+  // `blur` ne bulle pas : on l'écoute en capture, et uniquement pour les
+  // champs de renommage (un simple quitter le champ vaut validation).
+  container.addEventListener('blur', (event) => {
+    const el = event.target;
+    if (el && el.dataset && el.dataset.codi6Label) commitLabel(el);
+  }, true);
+  container.addEventListener('keydown', (event) => {
+    const el = event.target;
+    if (!el || !el.dataset || !el.dataset.codi6Label) return;
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      el.blur();                            // déclenche « change »
+    } else if (event.key === 'Escape') {
+      const ch = codi6ChannelById(el.dataset.codi6Label);
+      if (ch) el.value = codi6NormalizeLabel(ch.label, el.dataset.codi6Label);
+      el.blur();
+    }
+  });
   container.addEventListener('click', (event) => {
     const el = event.target;
     if (el && el.dataset && el.dataset.action === 'wired') {
@@ -3549,6 +3634,9 @@ function computeDirtyItems() {
       const curCh = cur.channels[refCh.id - 1];
       if (!curCh) return;
       const label = `CODI6 canal ${refCh.id}`;
+      if (refCh.label !== curCh.label) {
+        items.push(`${label} : nom ${refCh.label} → ${curCh.label}`);
+      }
       if (refCh.wired !== curCh.wired) {
         items.push(`${label} : ${refCh.wired ? 'câblé' : 'non câblé'} → `
           + `${curCh.wired ? 'câblé' : 'non câblé'}`);

@@ -399,7 +399,9 @@ def _merge_channels(base: List[dict], patch: Any) -> List[dict]:
 
     Un canal est identifié par ``id`` ; les clés absentes d'un patch sont
     conservées, et ``effect`` est fusionné clé par clé (le front peut
-    n'envoyer que ``{"id": 2, "effect": {"mode": "chase"}}``).
+    n'envoyer que ``{"id": 2, "effect": {"mode": "chase"}}``). ``label``
+    est fusionné comme les autres clés : le renommage d'un connecteur passe
+    par ici, puis par :func:`config.normalize_codi6` (validation/borne).
     """
     by_id: Dict[int, dict] = {
         ch["id"]: copy.deepcopy(ch)
@@ -557,6 +559,10 @@ def _channel_commands(ch_id: int, old: dict, new: dict,
     firmware connaît, avec ``CH n MODE <mode 1.x>`` dérivé du couple
     (anim, palette). ``legacy=False`` : protocole v2 (``ANIM``, ``PALETTE``,
     ``DEPTH``, ``DIR bounce``).
+
+    ``label`` n'est JAMAIS comparé ici : c'est un libellé d'interface, il
+    n'existe pas dans le protocole série (renommer un connecteur n'envoie
+    donc rien au boîtier).
     """
     commands: List[str] = []
     if old.get("leds") != new.get("leds"):

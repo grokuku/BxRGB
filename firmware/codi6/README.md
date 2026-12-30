@@ -16,6 +16,13 @@ Les canaux 5 et 6 sont **présents dans le firmware** (broches 10 et 11) mais
 `wired:false` / `leds:0` dans la configuration : rien n'est piloté tant que
 l'utilisateur ne les active pas.
 
+La colonne « Usage » décrit le **câblage de la machine de référence** : les
+broches sont figées dans le firmware, mais les **libellés** des connecteurs
+sont purement « interface » — ils se renomment depuis l'onglet Boîtier de
+l'application (`POST /api/codi6/apply`, champ `label` de chaque canal) et ne
+sont jamais envoyés au MCU. Les libellés par défaut de la configuration sont
+neutres (« Connecteur 1 » … « Connecteur 6 »).
+
 Le MCU **rend les effets lui-même** : le daemon (`ballistix/codi6.py`) n'envoie
 que des paramètres (mode, couleurs, vitesse, luminosité, longueur de bande),
 jamais de pixels. Le boîtier continue d'animer quand le daemon est arrêté.

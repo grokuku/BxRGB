@@ -568,6 +568,103 @@ def test_legacy_mode_is_migrated_to_anim_times_palette():
 
 
 # ═══════════════════════════════════════════════════════════════
+# 3bis. Libellés des connecteurs (renommage depuis l'interface)
+# ═══════════════════════════════════════════════════════════════
+
+def test_default_labels_are_neutral():
+    """Les libellés par défaut ne présupposent AUCUN câblage réel."""
+    section = config.normalize_codi6(None)
+    assert [ch["label"] for ch in section["channels"]] == [
+        "Connecteur 1", "Connecteur 2", "Connecteur 3",
+        "Connecteur 4", "Connecteur 5", "Connecteur 6"]
+    # Les broches, elles, restent figées par le firmware.
+    assert [ch["pin"] for ch in section["channels"][:4]] == [6, 5, 3, 9]
+    assert [ch["pin"] for ch in section["channels"][4:]] == [None, None]
+
+
+def test_normalize_codi6_label_rules():
+    """Espaces/newlines normalisés, borne 48, repli si vide ou non-chaîne."""
+    assert config.normalize_codi6_label("  Façade  avant\n", "fb") == \
+        "Façade avant"
+    assert config.normalize_codi6_label("a\n\nb\tc", "fb") == "a b c"
+    assert config.normalize_codi6_label("", "Connecteur 2") == "Connecteur 2"
+    assert config.normalize_codi6_label("  \n\t ", "Connecteur 2") == \
+        "Connecteur 2"
+    assert config.normalize_codi6_label(None, "Connecteur 2") == "Connecteur 2"
+    assert config.normalize_codi6_label(42, "Connecteur 2") == "Connecteur 2"
+    assert config.normalize_codi6_label(["x"], "Connecteur 2") == \
+        "Connecteur 2"
+    bounded = config.normalize_codi6_label("x" * 200, "fb")
+    assert config.CODI6_LABEL_MAX == 48
+    assert bounded == "x" * 48
+    assert len(bounded) == config.CODI6_LABEL_MAX
+
+
+def test_normalize_codi6_accepts_and_bounds_label():
+    section = config.normalize_codi6({"channels": [
+        {"id": 2, "label": " Façade\nAvant "},
+        {"id": 3, "label": "   "},             # vide ⇒ libellé par défaut
+        {"id": 4, "label": "y" * 500},         # borné
+        {"id": 5, "label": 12},                 # pas une chaîne ⇒ défaut
+    ]})
+    by_id = {ch["id"]: ch for ch in section["channels"]}
+    assert by_id[2]["label"] == "Façade Avant"
+    assert by_id[3]["label"] == "Connecteur 3"
+    assert by_id[4]["label"] == "y" * config.CODI6_LABEL_MAX
+    assert by_id[5]["label"] == "Connecteur 5"
+    # IDEMPOTENT : repasser la sortie dans normalize ne change rien
+    assert config.normalize_codi6(section)["channels"] == section["channels"]
+
+
+def test_legacy_labels_are_kept_without_forced_migration():
+    """Un config.json portant les anciens libellés les conserve tels quels."""
+    section = config.normalize_codi6({"channels": [
+        {"id": 1, "label": "Ventilo 1"},
+        {"id": 4, "label": "Façade Lian Li Lancool II"},
+    ]})
+    assert section["channels"][0]["label"] == "Ventilo 1"
+    assert section["channels"][3]["label"] == "Façade Lian Li Lancool II"
+    # les canaux non mentionnés prennent le libellé NEUTRE par défaut
+    assert section["channels"][1]["label"] == "Connecteur 2"
+
+
+def test_renaming_a_channel_sends_nothing_to_the_mcu(attached):
+    """``label`` est un libellé d'interface : AUCUN octet ne part au MCU."""
+    result = codi6.codi6_update_settings(channels=[{"id": 2,
+                                                   "label": "Façade"}])
+    assert result["settings"]["channels"][1]["label"] == "Façade"
+    assert attached.written == []
+    assert result["push"]["sent"] == []
+    assert result["push"]["nothing_to_push"] is True
+    assert codi6.codi6_get_settings()["channels"][1]["label"] == "Façade"
+    # Les autres canaux ne bougent pas (fusion par id).
+    assert codi6.codi6_get_settings()["channels"][0]["label"] == \
+        "Connecteur 1"
+
+
+def test_route_channels_accepts_and_normalizes_label(cfgdir):
+    with TestClient(server.app) as client:
+        response = client.post("/api/codi6/channels", json={"channels": [
+            {"id": 2, "label": "  Façade\nAvant  "},
+            {"id": 3, "label": ""},
+        ]})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["settings"]["channels"][1]["label"] == "Façade Avant"
+    assert body["settings"]["channels"][2]["label"] == "Connecteur 3"
+    assert body["push"]["nothing_to_push"] is True
+
+
+def test_route_apply_renames_without_mcu_traffic(attached, cfgdir):
+    with TestClient(server.app) as client:
+        client.post("/api/codi6/apply",
+                    json={"channels": [{"id": 1, "label": "Avant"}]})
+        settings = client.get("/api/codi6/settings").json()
+    assert settings["channels"][0]["label"] == "Avant"
+    assert attached.written == []
+
+
+# ═══════════════════════════════════════════════════════════════
 # 4. Encodage des commandes / ACK / erreurs
 # ═══════════════════════════════════════════════════════════════
 

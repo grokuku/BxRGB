@@ -87,9 +87,16 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         },
     },
     # ── Contrôleur ARGB Gelid CODI6 (Arduino UNO CH340) ──────────
-    # 6 canaux : 4 câblés (broches Arduino 6, 5, 3, 9 = ventilo 1, 2, 3 et
-    # façade Lian Li Lancool II) + 2 connecteurs libres (broches 10, 11 du
-    # firmware), ``wired: false`` et prêts à être activés.
+    # 6 canaux : 4 câblés (broches Arduino 6, 5, 3, 9 = connecteurs 1 à 4) +
+    # 2 connecteurs libres (broches 10, 11 du firmware), ``wired: false`` et
+    # prêts à être activés.
+    #
+    # ``label`` est un libellé PUREMENT « interface » : il est affiché dans
+    # l'onglet Boîtier et modifiable depuis l'UI (POST /api/codi6/apply ou
+    # /api/codi6/channels), mais il n'existe PAS dans le protocole série —
+    # aucun changement de libellé n'envoie quoi que ce soit au MCU.
+    # Les libellés par défaut sont NEUTRES (« Connecteur N ») : à l'utilisateur
+    # de nommer ses connecteurs selon son câblage réel.
     #
     # MODÈLE MÉMOIRE : QUOTA DE LED TOTAL PARTAGÉ. Il n'y a PAS 48 LEDs
     # réservées par canal : les canaux se partagent ``max_total_leds``
@@ -118,37 +125,37 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "fps": 25,
         },
         "channels": [
-            {"id": 1, "label": "Ventilo 1", "pin": 6, "wired": True,
+            {"id": 1, "label": "Connecteur 1", "pin": 6, "wired": True,
              "leds": 18,
              "effect": {"anim": "incandescence", "palette": "uni",
                         "colors": [[255, 80, 0], [255, 0, 0]],
                         "speed": 50, "brightness": 60,
                         "direction": "fwd", "depth": 30}},
-            {"id": 2, "label": "Ventilo 2", "pin": 5, "wired": True,
+            {"id": 2, "label": "Connecteur 2", "pin": 5, "wired": True,
              "leds": 18,
              "effect": {"anim": "incandescence", "palette": "uni",
                         "colors": [[255, 80, 0], [255, 0, 0]],
                         "speed": 50, "brightness": 60,
                         "direction": "fwd", "depth": 30}},
-            {"id": 3, "label": "Ventilo 3", "pin": 3, "wired": True,
+            {"id": 3, "label": "Connecteur 3", "pin": 3, "wired": True,
              "leds": 18,
              "effect": {"anim": "incandescence", "palette": "uni",
                         "colors": [[255, 80, 0], [255, 0, 0]],
                         "speed": 50, "brightness": 60,
                         "direction": "fwd", "depth": 30}},
-            {"id": 4, "label": "Façade Lian Li Lancool II", "pin": 9,
+            {"id": 4, "label": "Connecteur 4", "pin": 9,
              "wired": True, "leds": 18,
              "effect": {"anim": "incandescence", "palette": "uni",
                         "colors": [[255, 80, 0], [255, 0, 0]],
                         "speed": 50, "brightness": 60,
                         "direction": "fwd", "depth": 30}},
-            {"id": 5, "label": "Connecteur 5 (non câblé)", "pin": None,
+            {"id": 5, "label": "Connecteur 5", "pin": None,
              "wired": False, "leds": 0,
              "effect": {"anim": "off", "palette": "uni",
                         "colors": [[255, 80, 0], [255, 0, 0]],
                         "speed": 50, "brightness": 60,
                         "direction": "fwd", "depth": 30}},
-            {"id": 6, "label": "Connecteur 6 (non câblé)", "pin": None,
+            {"id": 6, "label": "Connecteur 6", "pin": None,
              "wired": False, "leds": 0,
              "effect": {"anim": "off", "palette": "uni",
                         "colors": [[255, 80, 0], [255, 0, 0]],
@@ -458,6 +465,27 @@ def _clamp_int(value: Any, lo: int, hi: int, default: int) -> int:
     return max(lo, min(hi, number))
 
 
+def normalize_codi6_label(value: Any, fallback: str = "") -> str:
+    """Normalise un libellé de connecteur CODI6 (SOURCE UNIQUE, ne lève jamais).
+
+    Règles :
+
+      - chaîne uniquement (tout autre type retombe sur ``fallback``) ;
+      - retours à la ligne, tabulations et espaces multiples réduits à UN
+        seul espace, espaces de bord retirés ;
+      - longueur bornée à ``CODI6_LABEL_MAX`` (48) ;
+      - résultat vide ⇒ ``fallback`` (le libellé par défaut du canal).
+
+    Ce libellé est purement « interface » : il n'entre PAS dans le protocole
+    série du firmware, un changement de libellé n'émet aucune commande.
+    """
+    if isinstance(value, str):
+        text = " ".join(value.split())          # \n, \t, espaces multiples
+        if text:
+            return text[:CODI6_LABEL_MAX].rstrip() or fallback
+    return fallback
+
+
 def normalize_codi6_effect(section: Any) -> dict:
     """Valide/borne l'effet d'un canal CODI6 (ne lève jamais).
 
@@ -536,6 +564,10 @@ def normalize_codi6(section: Any) -> dict:
       - ``colors`` : deux triplets 0..255 (:func:`sanitize_color`) ;
       - ``speed``/``brightness``/``depth`` : 0..100 ;
         ``direction`` : ``fwd``/``rev``/``bounce`` ;
+      - ``label`` : chaîne non vide, espaces normalisés, bornée à
+        ``CODI6_LABEL_MAX`` (48), repli sur le libellé par défaut du canal
+        (voir :func:`normalize_codi6_label`) — libellé PUREMENT « interface »,
+        jamais envoyé au firmware ;
       - ``port`` : ``None`` ou une chaîne commençant par ``/dev/``.
     """
     defaults = DEFAULT_CONFIG["codi6"]
@@ -607,10 +639,8 @@ def normalize_codi6(section: Any) -> dict:
         if not wired:
             pin = None
 
-        label = entry.get("label", fallback["label"])
-        if not isinstance(label, str) or not label.strip():
-            label = fallback["label"]
-        label = label.strip()[:CODI6_LABEL_MAX]
+        label = normalize_codi6_label(entry.get("label", fallback["label"]),
+                                      fallback["label"])
 
         channels.append({
             "id": ch_id,

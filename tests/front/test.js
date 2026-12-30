@@ -1114,6 +1114,43 @@
     check('après save : plus de dirty',
       document.getElementById('btn-save').disabled === true);
 
+    // 8bis) Renommage d'un connecteur (champ de la carte, validé sur change/blur).
+    const label4 = document.getElementById('codi6-ch-4-label');
+    check('champ de renommage présent (connecteur 4, libellé neutre)',
+      !!label4 && label4.tagName === 'INPUT' &&
+      label4.value === 'Connecteur 4', label4 && label4.value);
+    // NB : un <input type="text"> retire les retours à la ligne de sa valeur
+    // (spec HTML) — on éprouve ici les espaces multiples + les bords
+    // (les \n sont couverts côté serveur par normalize_codi6_label).
+    label4.value = '  Façade    avant  ';
+    label4.dispatchEvent(new Event('change', { bubbles: true }));
+    label4.dispatchEvent(new Event('blur', { bubbles: true }));
+    await sleep(800);
+    applies = calls(await stats(), '/api/codi6/apply');
+    last = applies[applies.length - 1];
+    check('renommage : POST /api/codi6/apply porte label (normalisé)',
+      !!last && Array.isArray(last.body.channels) &&
+      last.body.channels.some((c) => Number(c.id) === 4 &&
+        c.label === 'Façade avant'),
+      last && JSON.stringify(last.body.channels && last.body.channels[3]));
+    check('renommage : champ normalisé (espaces multiples + bords)',
+      document.getElementById('codi6-ch-4-label').value === 'Façade avant',
+      document.getElementById('codi6-ch-4-label').value);
+    check('dirty : « CODI6 canal 4 : nom Connecteur 4 → Façade avant »',
+      await waitFor(() => document.getElementById('dirty-badge').title
+        .indexOf('CODI6 canal 4 : nom Connecteur 4 → Façade avant') !== -1, 2500),
+      document.getElementById('dirty-badge').title);
+    check('renommage : libellé mémorisé côté serveur',
+      await waitFor(() => (document.getElementById('codi6-ch-4-label').value
+        === 'Façade avant'), 2000));
+    document.getElementById('btn-save').click();
+    await waitFor(() => document.getElementById('btn-save').disabled === true &&
+      document.getElementById('dirty-badge').hidden === true, 6000);
+    const savedRef2 = await (await fetch('/api/saved')).json();
+    check('référence : libellé du canal 4 = Façade avant',
+      !!savedRef2.codi6 && savedRef2.codi6.channels[3].label === 'Façade avant',
+      savedRef2.codi6 && savedRef2.codi6.channels[3].label);
+
     // 9) Nouvelle modification → Cancel restaure la référence.
     const leds3 = document.getElementById('codi6-ch-3-leds');
     leds3.value = '9';
@@ -1186,6 +1223,12 @@
     check('F5 : longueur du canal 2 réhydratée (36)',
       document.getElementById('codi6-ch-2-leds').value === '36',
       document.getElementById('codi6-ch-2-leds').value);
+    check('F5 : libellé du canal 4 réhydraté (Façade avant)',
+      document.getElementById('codi6-ch-4-label').value === 'Façade avant',
+      document.getElementById('codi6-ch-4-label').value);
+    check('F5 : libellé neutre conservé pour le canal 1',
+      document.getElementById('codi6-ch-1-label').value === 'Connecteur 1',
+      document.getElementById('codi6-ch-1-label').value);
     check('F5 : animation du canal 1 réhydratée (scroll)',
       document.getElementById('codi6-ch-1-anim').value === 'scroll',
       document.getElementById('codi6-ch-1-anim').value);

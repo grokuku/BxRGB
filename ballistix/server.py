@@ -2019,6 +2019,12 @@ async def codi6_apply_endpoint(body: dict = {}):
          "fps": 25,
          "force": true}
 
+    Un canal accepte aussi ``label`` (renommage d'un connecteur depuis l'UI) :
+    validé/normalisé par ``config.normalize_codi6`` (chaîne, espaces
+    normalisés, 1..48 caractères, repli sur le libellé par défaut si vide).
+    Le libellé est PUREMENT « interface » : il n'existe pas dans le protocole
+    série, un renommage n'émet donc AUCUNE commande vers le boîtier.
+
     Les canaux sont fusionnés par ``id`` (un patch partiel ne perd rien) et
     seules les lignes dont la valeur DIFFÈRE de l'état mémoire sont envoyées
     au boîtier. La persistance reste POST /api/save.
@@ -2066,7 +2072,8 @@ async def codi6_resync_endpoint():
 
 @app.post("/api/codi6/channels")
 async def codi6_channels_endpoint(body: dict = {}):
-    """Règle la géométrie des canaux : longueurs de LED, câblage, broches.
+    """Règle la géométrie des canaux : longueurs de LED, câblage, broches,
+    et LIBELLÉS (renommage).
 
     Body : {"channels": [{"id": 4, "leds": 18, "wired": true,
     "pin": 9, "label": "Façade"}]}
@@ -2076,6 +2083,12 @@ async def codi6_channels_endpoint(body: dict = {}):
     sont bornées par la borne d'un canal (90) PUIS par le **quota total
     partagé** (192) : au-delà, les derniers canaux sont tronqués (voir
     ``config.apply_led_quota``).
+
+    ``label`` : validé/normalisé par ``config.normalize_codi6_label`` (chaîne
+    seule, espaces et retours à la ligne réduits à un espace, 1..48
+    caractères, repli sur le libellé par défaut du canal si vide). C'est un
+    libellé d'INTERFACE : il n'est jamais envoyé au firmware, la broche
+    (``pin``) reste figée côté MCU.
     """
     body = body or {}
     channels = body.get("channels")
