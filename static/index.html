@@ -63,6 +63,8 @@
   <nav class="tabs" role="tablist" aria-label="Sections">
     <button class="tab-btn active" id="tabbtn-ballistix" data-tab="ballistix" role="tab" aria-selected="true">💾 Ballistix</button>
     <button class="tab-btn" id="tabbtn-kraken" data-tab="kraken" role="tab" aria-selected="false">🦑 Kraken</button>
+    <button class="tab-btn" id="tabbtn-codi6" data-tab="codi6" role="tab" aria-selected="false">🔌 Boîtier (CODI6)</button>
+    <button class="tab-btn" id="tabbtn-aura" data-tab="aura" role="tab" aria-selected="false">🖥 Carte mère</button>
   </nav>
 
   <!-- ════════════════════════ ONGLET BALLISTIX ════════════════════════ -->
@@ -335,6 +337,211 @@
             <button class="btn btn-primary" id="kraken-btn-gallery-add">➕ Ajouter</button>
           </div>
           <div class="kraken-gallery-list" id="kraken-gallery-list"></div>
+        </div>
+      </div>
+
+    </div>
+  </section>
+
+  <!-- ════════════════════════ ONGLET AURA (carte mère · HID 0b05:18f3) ════════════════════════ -->
+  <section id="tab-aura" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-aura">
+    <div class="k-grid-a">
+
+      <!-- ─── Colonne 1 : statut + topologie lue ─── -->
+      <div class="k-col">
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">🖥 Statut Aura</span>
+            <span class="badge" id="aura-badge">Vérification...</span>
+          </div>
+          <div class="codi6-status" id="aura-status">
+            <p class="hint">Recherche du contrôleur ASUS Aura de la carte mère (HID 0b05:18f3)...</p>
+          </div>
+          <!-- Bandeau honnête : le contrôleur n'a aucun readback d'état. -->
+          <div class="scope-note">ⓘ <b>Le contrôleur Aura ne renvoie pas son état courant</b> :
+            la référence est le fichier de config (section <code>aura</code>). Ce qui est affiché
+            ici vient de la <b>sonde d'identification</b> (firmware <code>EC 82</code>, topologie
+            <code>EC B0</code>) — jamais du mode ou des couleurs en cours.</div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">📐 Topologie lue</span>
+            <span class="badge" id="aura-topo-badge">—</span>
+          </div>
+          <div class="codi6-status" id="aura-topology">
+            <p class="hint">Topologie non encore sondée.</p>
+          </div>
+          <div class="hint">Les compteurs (canaux ARGB, LED soudées, headers 12 V) sont
+            <b>lus sur la carte</b> (<code>EC B0</code> → <code>EC 30</code>), jamais codés en dur.</div>
+        </div>
+      </div>
+
+      <!-- ─── Colonne 2 : mode global ─── -->
+      <div class="k-col">
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">🎛 Mode global</span>
+            <span class="badge" id="aura-mode-badge">—</span>
+          </div>
+          <div class="codi6-field">
+            <span>Mode du contrôleur</span>
+            <select class="codi6-select" id="aura-mode">
+              <option value="off">Éteint</option>
+              <option value="static">Statique</option>
+              <option value="breathing">Respiration</option>
+              <option value="cycle">Cycle (spectre)</option>
+              <option value="rainbow">Arc-en-ciel</option>
+            </select>
+          </div>
+          <div class="slider-row">
+            <label><span>Couleur globale</span><b id="aura-color-hex">#ff0000</b></label>
+            <input type="color" class="codi6-color" id="aura-color" value="#ff0000">
+          </div>
+          <div class="slider-row">
+            <label><span>Vitesse</span><b id="aura-speed-value">50</b></label>
+            <input type="range" id="aura-speed" min="0" max="100" step="1" value="50">
+          </div>
+          <div class="slider-row">
+            <label><span>Luminosité</span><b id="aura-brightness-value">100</b></label>
+            <input type="range" id="aura-brightness" min="0" max="100" step="1" value="100">
+          </div>
+          <div class="hint" id="aura-mode-hint">Un mode <b>dynamique</b> (respiration, cycle,
+            arc-en-ciel) s'applique à <b>tous les canaux</b> du contrôleur : seul « Statique »
+            permet une couleur par zone. « Éteint » éteint tout.</div>
+          <div class="hint-warn" style="margin-top:8px;">⚠ Le protocole d'effet
+            n'expose <b>ni vitesse ni luminosité</b> (à confirmer sur matériel) : ces deux
+            réglages sont mémorisés dans la référence mais n'émettent aucune trame.</div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">💾 Persistance</span>
+            <span class="badge" id="aura-nvram-badge">NVRAM non écrite</span>
+          </div>
+          <label class="aura-check">
+            <input type="checkbox" id="aura-commit-nvram">
+            <span>Écrire aussi en NVRAM du contrôleur (« Enregistrer »)</span>
+          </label>
+          <div class="hint">Par défaut, « Enregistrer » ne fait que figer la référence
+            dans <code>config.json</code> : la flash du contrôleur n'est <b>pas</b> usée.
+            Cochez cette case pour un commit explicite (<code>EC 3F</code>). Une coupure
+            d'alimentation peut faire revenir le « rainbow » d'usine : la référence est
+            ré-appliquée au démarrage (une trame, gratuit).</div>
+        </div>
+      </div>
+
+      <!-- ─── Colonne 3 : zones du contrôleur ─── -->
+      <div class="k-col">
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">🎛 Zones du contrôleur</span>
+            <span class="badge" id="aura-zones-badge">—</span>
+          </div>
+          <div class="hint" style="margin-bottom:10px;">Chaque carte est un <b>canal</b> du
+            contrôleur, avec son adresse matérielle. « 🧪 Identifier » allume la zone en rouge
+            pendant 8 s puis restaure la référence : c'est le seul moyen de savoir quelle zone
+            physique correspond à quel canal.</div>
+          <!-- Cartes des zones — rendues par app.js (auraRenderZones). -->
+          <div class="aura-zones" id="aura-zones"></div>
+          <div class="hint hidden" id="aura-zones-hint">Réglages Aura indisponibles (serveur injoignable).</div>
+        </div>
+      </div>
+
+    </div>
+  </section>
+
+  <!-- ════════════════════════ ONGLET CODI6 (ARGB · Arduino UNO CH340) ════════════════════════ -->
+  <section id="tab-codi6" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-codi6">
+    <div class="k-grid-a">
+
+      <!-- ─── Colonne 1 : statut + quota / cadence ─── -->
+      <div class="k-col">
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">🔌 Statut CODI6</span>
+            <span class="badge" id="codi6-badge">Vérification...</span>
+          </div>
+          <div class="codi6-status" id="codi6-status">
+            <p class="hint">Recherche du contrôleur ARGB CODI6 (Arduino UNO, CH340)...</p>
+          </div>
+          <!-- Bandeau honnête : le boîtier n'a aucun readback d'état.
+               On affiche « commandes acquittées » et non « état vérifié ». -->
+          <div class="scope-note">ⓘ <b>Le CODI6 ne renvoie pas son état</b> : la référence est le
+            fichier de config (section <code>codi6</code>). Chaque réglage est <b>acquitté</b> par le
+            boîtier (<code>OK …</code>) ; « connecté » veut dire qu'une commande a été acquittée récemment.</div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">📊 Quota de LED &amp; cadence</span>
+            <span class="badge" id="codi6-quota-badge">— / 192 LED</span>
+          </div>
+          <div class="codi6-quota">
+            <div class="codi6-quota-bar"><span id="codi6-quota-fill"></span></div>
+            <div class="codi6-quota-text" id="codi6-quota-text">0 / 192 LED utilisées</div>
+          </div>
+          <div class="slider-row">
+            <label><span>Cadence globale</span><b id="codi6-fps-value">25 i/s</b></label>
+            <input type="range" id="codi6-fps" min="1" max="60" step="1" value="25">
+          </div>
+          <div class="hint">Un seul quota partagé par les 6 connecteurs (192 LED max) : il est
+            alloué connecteur par connecteur, dans l'ordre — au-delà, les derniers sont tronqués.</div>
+        </div>
+      </div>
+
+      <!-- ─── Colonne 2 : aperçu + firmware ─── -->
+      <div class="k-col">
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">👁 Aperçu des connecteurs</span>
+            <span class="badge" id="codi6-preview-badge">—</span>
+          </div>
+          <div class="codi6-preview-wrap">
+            <canvas id="codi6-preview" width="620" height="210"></canvas>
+          </div>
+          <!-- Rendu 100 % client (aucun PNG serveur) : bande de pastilles par
+               connecteur, recolorée à chaque réglage. -->
+          <div class="hint" style="margin-top:8px;">Aperçu indicatif calculé dans le navigateur
+            (longueur, couleur, effet, luminosité de chaque connecteur) — le rendu réel est fait par le boîtier.</div>
+        </div>
+
+        <div class="card" id="codi6-firmware-card">
+          <div class="card-head">
+            <span class="card-title">💾 Firmware</span>
+            <span class="badge" id="codi6-fw-badge">—</span>
+          </div>
+          <div class="codi6-fw-info" id="codi6-fw-info">
+            <p class="hint">Lecture des métadonnées du firmware embarqué...</p>
+          </div>
+          <div class="sep"></div>
+          <button class="btn btn-primary" id="codi6-btn-flash" disabled
+                  style="width:100%;justify-content:center;">⬆ Installer le firmware</button>
+          <div class="hint-warn" style="margin-top:8px;">⚠ Le flash dure ~20 s : <b>ne débranchez pas</b>
+            le boîtier et ne coupez pas l'alimentation. Le port série est libéré puis repris, et
+            l'état courant est ré-appliqué automatiquement. Seul le <code>.hex</code> embarqué dans
+            l'image peut être flashé (aucun fichier utilisateur).</div>
+          <div class="codi6-flash-progress hidden" id="codi6-flash-progress">
+            <div class="codi6-flash-bar"><span id="codi6-flash-fill"></span></div>
+            <div class="hint" id="codi6-flash-status">Flash en cours...</div>
+          </div>
+          <div class="codi6-flash-result hidden" id="codi6-flash-result"></div>
+        </div>
+      </div>
+
+      <!-- ─── Colonne 3 : les 6 connecteurs RGB ─── -->
+      <div class="k-col">
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">🎛 Connecteurs RGB</span>
+            <span class="badge" id="codi6-channels-badge">6 connecteurs</span>
+          </div>
+          <div class="hint" style="margin-bottom:10px;">Nombre de LED par connecteur, puis l'effet de
+            chacun — comme pour les barrettes de RAM. Les connecteurs 5 et 6 sont libres côté boîtier
+            (D10 / D11) : « Activer » les câble.</div>
+          <!-- Cartes des 6 canaux — rendues par app.js (codi6RenderChannels). -->
+          <div class="codi6-channels" id="codi6-channels"></div>
+          <div class="hint hidden" id="codi6-channels-hint">Réglages CODI6 indisponibles (serveur injoignable).</div>
         </div>
       </div>
 

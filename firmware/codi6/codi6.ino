@@ -27,6 +27,13 @@
 #include "state.h"
 #include "effects.h"
 
+// ── État global : DÉFINITIONS (state.h les déclare `extern`) ────────
+// Sans ces deux définitions, l'édition de liens échoue :
+//   undefined reference to `channels' / to `globalFps'
+// `stateDefaults()` (state.h) écrase ensuite ces valeurs au démarrage.
+ChannelConfig channels[MAX_CHANNELS];
+uint8_t globalFps = CODI6_FPS_DEFAULT;
+
 // ── Tampon de LEDs : UN SEUL, dimensionné par le quota total ───────
 // 192 × 3 octets = 576 o de SRAM. Les tranches des canaux sont des vues
 // de ce tampon (offset dynamique) — plus de tranches fixes de 48.
@@ -40,6 +47,12 @@ static CRGB leds[MAX_TOTAL_LEDS];
 // -DCODI6_USE_GLOBAL_SHOW=1 : repli sur FastLED.show() (chaque contrôleur
 // garde sa propre tranche — pointeur + longueur — donc le rendu reste
 // correct).
+// ⚠ Attention : cette surcharge prend TOUJOURS 3 arguments
+// (données, nombre de LED, échelle 0..255) — la forme à 2 arguments
+// n'existe pas en FastLED 3.3.3 (« no matching function for call to
+// CLEDController::show(CRGB*, const uint8_t&) »). On passe 255 : la
+// luminosité par canal est déjà appliquée par effects.h (nscale8_video),
+// une seconde échelle l'écraserait.
 #ifndef CODI6_USE_GLOBAL_SHOW
 #define CODI6_USE_GLOBAL_SHOW 0
 #endif
@@ -94,7 +107,9 @@ void showChannel(uint8_t c) {
   (void)c;
   FastLED.show();
 #else
-  FastLED[c].show(leds + slices[c], n);
+  // 3e argument obligatoire en FastLED 3.3.x : échelle matérielle (255 =
+  // neutre — la luminosité du canal est déjà appliquée dans leds[]).
+  FastLED[c].show(leds + slices[c], (int)n, (uint8_t)255);
 #endif
 }
 

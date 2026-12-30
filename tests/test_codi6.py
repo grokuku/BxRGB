@@ -22,10 +22,15 @@ Lancement :
     python -m pytest tests/test_codi6.py -v
 """
 
+import hashlib
+import importlib.util
 import json
+import subprocess
+import sys
 import threading
 import time
 import types
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -942,7 +947,11 @@ def test_route_channels_normalizes_lengths(cfgdir):
 
 
 # ═══════════════════════════════════════════════════════════════
-# 8. Firmware : info + flash (squelette)
+# 8. Firmware : info + flash (PLACEHOLDER)
+
+
+# ═══════════════════════════════════════════════════════════════
+# 8. Firmware : info + flash (vague 2 : avrdude réel, binaire embarqué)
 # ═══════════════════════════════════════════════════════════════
 
 def test_firmware_info_reads_info_json():
@@ -965,18 +974,560 @@ def test_firmware_info_missing_file_is_reported(monkeypatch, tmp_path):
     assert info["avrdude"] is None or isinstance(info["avrdude"], str)
 
 
-def test_firmware_flash_is_honest_skeleton():
+@pytest.fixture()
+def firmware_dir(tmp_path, monkeypatch):
+    """Dossier ``firmware/codi6`` factice : info.json « compilé » + .hex.
+
+    Reproduit ce que l'étage Docker ``codi6-firmware`` produit dans l'image.
+    """
+    directory = tmp_path / "firmware" / "codi6"
+    (directory / "build").mkdir(parents=True)
+    hex_path = directory / "build" / "codi6.ino.hex"
+    hex_path.write_text(":100000000C945C000C946E00000000000000\n:00000001FF\n",
+                        encoding="ascii")
+    info = {
+        "firmware": "codi6",
+        "version": "1.0.0",
+        "sha256": hashlib.sha256(hex_path.read_bytes()).hexdigest(),
+        "built_at": "2026-01-02T03:04:05Z",
+        "built": True,
+        "ram_bytes": 1450,
+        "flash_bytes": 12345,
+        "max_channels": 6,
+        "max_total_leds": 192,
+        "max_leds_per_channel": 90,
+        "memory_model": "shared_quota",
+        "protocol_version": "1.0.0",
+    }
+    (directory / "codi6.info.json").write_text(json.dumps(info),
+                                               encoding="utf-8")
+    monkeypatch.setattr(codi6, "_firmware_dir", lambda: directory)
+    monkeypatch.setattr(codi6.shutil, "which",
+                        lambda name: "/usr/bin/avrdude" if name == "avrdude"
+                        else None)
+    return types.SimpleNamespace(dir=directory, hex=hex_path, info=info)
+
+
+def _fake_run(returncode=0, stdout="", stderr=""):
+    """Remplace ``subprocess.run`` : capture la commande, rend un compte-rendu."""
+    runs = []
+
+    def run(command, **kwargs):
+        runs.append({"command": list(command), "kwargs": kwargs})
+        return types.SimpleNamespace(returncode=returncode, stdout=stdout,
+                                     stderr=stderr)
+
+    return run, runs
+
+
+def test_firmware_info_built_true_exposes_hex_and_avrdude(firmware_dir):
+    info = codi6.codi6_firmware_info()
+    assert info["built"] is True
+    assert info["sha256"] == firmware_dir.info["sha256"]
+    assert info["built_at"] == "2026-01-02T03:04:05Z"
+    assert info["ram_bytes"] == 1450
+    assert info["flash_bytes"] == 12345
+    assert info["error"] is None
+    assert info["hex_present"] is True
+    assert info["hex_path"] == str(firmware_dir.hex)
+    assert info["avrdude"] == "/usr/bin/avrdude"
+
+
+def test_avrdude_command_matches_unos_bootloader():
+    command = codi6.avrdude_command("/dev/ttyUSB0", "/app/codi6.ino.hex",
+                                    "/usr/bin/avrdude")
+    assert command == [
+        "/usr/bin/avrdude",
+        "-c", "arduino",          # UNO/CH340 à bootloader optiboot
+        "-p", "m328p",
+        "-P", "/dev/ttyUSB0",
+        "-b", "115200",
+        "-U", "flash:w:/app/codi6.ino.hex:i",
+    ]
+    # Un chemin avec des espaces reste UN argument (aucun shell) :
+    spaced = codi6.avrdude_command("/dev/ttyUSB0", "/tmp/mon hex.hex", "avrdude")
+    assert "-U" in spaced and "flash:w:/tmp/mon hex.hex:i" in spaced
+
+
+def test_flash_refuses_binary_outside_firmware_dir(monkeypatch, cfgdir,
+                                                   firmware_dir):
+    """Aucun binaire fourni par l'appelant n'est accepté."""
+    evil = firmware_dir.dir.parent.parent / "evil.hex"
+    evil.write_text(":00000001FF\n", encoding="ascii")
+    run, runs = _fake_run()
+    monkeypatch.setattr(codi6.subprocess, "run", run)
+
+    result = codi6.codi6_flash(port="/dev/ttyUSB0", hex_path=str(evil))
+
+    assert result["ok"] is False
+    assert result["flashed"] is False
+    assert "refusé" in result["error"]
+    assert runs == []                      # avrdude n'est jamais lancé
+
+
+def test_flash_refuses_non_hex_extension(monkeypatch, cfgdir, firmware_dir):
+    bogus = firmware_dir.dir / "codi6.ino.elf"
+    bogus.write_text("ELF", encoding="ascii")
+    run, runs = _fake_run()
+    monkeypatch.setattr(codi6.subprocess, "run", run)
+
+    result = codi6.codi6_flash(port="/dev/ttyUSB0", hex_path=str(bogus))
+
+    assert result["ok"] is False
+    assert "extension attendue .hex" in result["error"]
+    assert runs == []
+
+
+def test_flash_without_avrdude_or_hex_or_port(monkeypatch, cfgdir, tmp_path):
+    monkeypatch.setattr(codi6, "_firmware_dir", lambda: tmp_path)
+    monkeypatch.setattr(codi6.shutil, "which", lambda name: None)
+    monkeypatch.setattr(codi6, "codi6_detect",
+                        lambda preferred_port=None: {"available": True,
+                                                     "detected": False,
+                                                     "port": None,
+                                                     "port_source": None,
+                                                     "devices": [],
+                                                     "error": "rien"})
+    run, runs = _fake_run()
+    monkeypatch.setattr(codi6.subprocess, "run", run)
+
+    result = codi6.codi6_flash()
+
+    assert result["ok"] is False
+    assert "avrdude introuvable" in result["error"]
+    assert "aucun binaire compilé" in result["error"]
+    assert "aucun port série CODI6" in result["error"]
+    assert runs == []
+
+
+def test_flash_rejects_invalid_port(monkeypatch, cfgdir, firmware_dir):
+    run, runs = _fake_run()
+    monkeypatch.setattr(codi6.subprocess, "run", run)
+    result = codi6.codi6_flash(port="ttyUSB0")
+    assert result["ok"] is False
+    assert "port série invalide" in result["error"]
+    assert runs == []
+
+
+def test_flash_success_closes_port_runs_avrdude_and_reapplies_state(
+        monkeypatch, cfgdir, firmware_dir, with_pyserial, attached):
+    """Séquence complète : port fermé → avrdude → port rouvert → état réémis."""
+    entries = [FakePortInfo("/dev/ttyUSB0", vid=codi6.CODI6_VID,
+                            pid=codi6.CODI6_PID)]
+    monkeypatch.setattr(codi6, "list_ports", _fake_list_ports(entries))
+    reopened = FakePort()
+    monkeypatch.setattr(codi6, "_open_port", lambda name: reopened)
+    run, runs = _fake_run(returncode=0, stdout="avrdude done.  Thank you.\n")
+    monkeypatch.setattr(codi6.subprocess, "run", run)
+
+    result = codi6.codi6_flash()
+
+    assert len(runs) == 1
+    assert runs[0]["command"] == [
+        "/usr/bin/avrdude", "-c", "arduino", "-p", "m328p",
+        "-P", "/dev/ttyUSB0", "-b", "115200",
+        "-U", f"flash:w:{firmware_dir.hex}:i",
+    ]
+    assert runs[0]["kwargs"]["timeout"] == codi6.FLASH_TIMEOUT
+    assert runs[0]["kwargs"]["capture_output"] is True
+    assert runs[0]["kwargs"]["check"] is False
+
+    # Le port du daemon est libéré AVANT avrdude (le port est exclusif).
+    assert attached.closed is True
+    # … puis rouvert, et l'état mémoire est ré-émis (le MCU a redémarré).
+    assert codi6._port is reopened
+    assert codi6._port_name == "/dev/ttyUSB0"
+    assert reopened.written[0] == "PING"
+    assert "VERSION" in reopened.written
+    assert "GLOBAL FPS 25" in reopened.written
+    assert "CH 1 LEDS 18" in reopened.written
+
+    assert result["ok"] is True
+    assert result["flashed"] is True
+    assert result["implemented"] is True
+    assert result["busy"] is False
+    assert result["returncode"] == 0
+    assert result["port"] == "/dev/ttyUSB0"
+    assert result["hex"] == str(firmware_dir.hex)
+    assert result["sha256"] == firmware_dir.info["sha256"]
+    assert result["error"] is None
+    assert result["duration_s"] is not None and result["duration_s"] >= 0
+    assert result["reconnect"]["ok"] is True
+
+
+def test_flash_failure_is_propagated_and_port_reopened(
+        monkeypatch, cfgdir, firmware_dir, with_pyserial, attached):
+    entries = [FakePortInfo("/dev/ttyUSB0", vid=codi6.CODI6_VID,
+                            pid=codi6.CODI6_PID)]
+    monkeypatch.setattr(codi6, "list_ports", _fake_list_ports(entries))
+    reopened = FakePort()
+    monkeypatch.setattr(codi6, "_open_port", lambda name: reopened)
+    run, runs = _fake_run(
+        returncode=1,
+        stderr="avrdude: stk500_recv(): programmer is not responding\n")
+    monkeypatch.setattr(codi6.subprocess, "run", run)
+
+    result = codi6.codi6_flash()
+
+    assert len(runs) == 1
+    assert result["ok"] is False
+    assert result["flashed"] is False
+    assert result["returncode"] == 1
+    assert "avrdude a échoué (code 1)" in result["error"]
+    assert "programmer is not responding" in result["error"]
+    assert result["stderr"].strip().endswith("programmer is not responding")
+    # Le boîtier n'est pas laissé sans lien : le port est rouvert.
+    assert codi6._port is reopened
+    assert result["reconnect"]["ok"] is True
+
+
+def test_flash_timeout_is_reported(monkeypatch, cfgdir, firmware_dir,
+                                   with_pyserial, attached):
+    entries = [FakePortInfo("/dev/ttyUSB0", vid=codi6.CODI6_VID,
+                            pid=codi6.CODI6_PID)]
+    monkeypatch.setattr(codi6, "list_ports", _fake_list_ports(entries))
+    monkeypatch.setattr(codi6, "_open_port", lambda name: FakePort())
+
+    def timeout_run(command, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=command, timeout=kwargs.get("timeout"))
+
+    monkeypatch.setattr(codi6.subprocess, "run", timeout_run)
+
+    result = codi6.codi6_flash(timeout=2.0)
+
+    assert result["ok"] is False
+    assert result["flashed"] is False
+    assert "n'a pas terminé en 2 s" in result["error"]
+
+
+def test_flash_missing_avrdude_binary_at_runtime(monkeypatch, cfgdir,
+                                                 firmware_dir, with_pyserial,
+                                                 attached):
+    """``avrdude`` annoncé par le PATH mais introuvable à l'exécution."""
+    entries = [FakePortInfo("/dev/ttyUSB0", vid=codi6.CODI6_VID,
+                            pid=codi6.CODI6_PID)]
+    monkeypatch.setattr(codi6, "list_ports", _fake_list_ports(entries))
+    monkeypatch.setattr(codi6, "_open_port", lambda name: FakePort())
+
+    def no_binary(command, **kwargs):
+        raise FileNotFoundError(2, "No such file or directory", command[0])
+
+    monkeypatch.setattr(codi6.subprocess, "run", no_binary)
+
+    result = codi6.codi6_flash()
+
+    assert result["ok"] is False
+    assert result["flashed"] is False
+    assert "avrdude introuvable" in result["error"]
+
+
+def test_flash_reports_reconnect_failure_honestly(monkeypatch, cfgdir,
+                                                  firmware_dir, with_pyserial,
+                                                  attached):
+    """Flash OK mais port non rouvert : ``flashed`` vrai, ``ok`` faux."""
+    monkeypatch.setattr(codi6, "list_ports", _fake_list_ports([]))
+    monkeypatch.setattr(codi6, "_by_id_ports", lambda: [])
+
+    def no_open(name):
+        raise OSError("device occupé")
+
+    monkeypatch.setattr(codi6, "_open_port", no_open)
+    run, _runs = _fake_run(returncode=0)
+    monkeypatch.setattr(codi6.subprocess, "run", run)
+
+    result = codi6.codi6_flash()
+
+    assert result["flashed"] is True
+    assert result["ok"] is False
+    assert "firmware flashé mais port non rouvert" in result["error"]
+    assert "device occupé" in result["error"]
+    assert result["reconnect"]["ok"] is False
+
+
+def test_flash_is_exclusive_busy_guard(monkeypatch, cfgdir, firmware_dir,
+                                      with_pyserial, attached):
+    run, runs = _fake_run(returncode=0)
+    monkeypatch.setattr(codi6.subprocess, "run", run)
+    assert codi6._flash_lock.acquire(blocking=False)
+    try:
+        result = codi6.codi6_flash(port="/dev/ttyUSB0")
+    finally:
+        codi6._flash_lock.release()
+    assert result["busy"] is True
+    assert result["ok"] is False
+    assert "déjà en cours" in result["error"]
+    assert runs == []
+
+
+def test_flash_real_environment_is_honest():
+    """Sans avrdude ni .hex ici : échec explicite, jamais d'exception."""
     result = codi6.codi6_flash()
     assert result["ok"] is False
     assert result["flashed"] is False
-    assert result["implemented"] is False
-    assert "non implémenté" in result["error"]
+    assert result["implemented"] is True
+    assert result["error"]
 
 
-def test_route_flash_returns_501(cfgdir):
+# ── Route POST /api/codi6/firmware/flash ────────────────────────
+
+def _flash_payload(ok=True, flashed=True, message=None, **extra):
+    payload = {
+        "ok": ok, "flashed": flashed, "implemented": True, "busy": False,
+        "port": "/dev/ttyUSB0", "hex": "/app/firmware/codi6/build/codi6.ino.hex",
+        "sha256": "ab" * 32, "avrdude": "/usr/bin/avrdude",
+        "command": ["/usr/bin/avrdude"], "returncode": 0 if ok else 1,
+        "duration_s": 4.5, "stdout": "", "stderr": "",
+        "error": None if ok else "avrdude a échoué (code 1) : boom",
+        "reconnect": {"ok": True, "connected": True, "port": "/dev/ttyUSB0",
+                      "firmware": "1.0.0", "error": None},
+        "firmware": {"version": "1.0.0", "flash_bytes": 12345},
+    }
+    payload.update(extra)
+    if message is not None:
+        payload["message"] = message
+    return payload
+
+
+def test_route_flash_success_payload(cfgdir, monkeypatch):
+    captured = []
+
+    def fake_flash(port=None, *args, **kwargs):
+        captured.append(port)
+        return _flash_payload()
+
+    monkeypatch.setattr(server, "codi6_flash", fake_flash)
     with TestClient(server.app) as client:
         response = client.post("/api/codi6/firmware/flash", json={})
-    assert response.status_code == 501
-    detail = response.json()["detail"]
-    assert detail["implemented"] is False
-    assert "non implémenté" in detail["message"]
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True
+    assert body["flashed"] is True
+    assert "Firmware 1.0.0 installé" in body["message"]
+    assert "12345 octets" in body["message"]
+    assert body["error"] is None
+    assert body["duration_s"] == 4.5
+    assert body["port"] == "/dev/ttyUSB0"
+    assert captured == [None]
+
+
+def test_route_flash_ignores_user_supplied_binary(cfgdir, monkeypatch):
+    """Un champ ``hex``/``file`` du body est ignoré : seul le port est lu."""
+    captured = []
+
+    def fake_flash(port=None, *args, **kwargs):
+        captured.append((port, args, kwargs))
+        return _flash_payload()
+
+    monkeypatch.setattr(server, "codi6_flash", fake_flash)
+    with TestClient(server.app) as client:
+        response = client.post("/api/codi6/firmware/flash", json={
+            "port": "/dev/ttyUSB3",
+            "hex": "/tmp/evil.hex",
+            "file": "/tmp/evil.hex",
+            "hex_path": "/tmp/evil.hex",
+        })
+    assert response.status_code == 200
+    assert captured[0][0] == "/dev/ttyUSB3"
+    assert captured[0][1] == () and captured[0][2] == {}
+
+
+def test_route_flash_failure_is_ok_false(cfgdir, monkeypatch):
+    monkeypatch.setattr(server, "codi6_flash",
+                        lambda port=None, *a, **k: _flash_payload(ok=False,
+                                                                  flashed=False))
+    with TestClient(server.app) as client:
+        response = client.post("/api/codi6/firmware/flash", json={})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is False
+    assert body["flashed"] is False
+    assert body["message"].startswith("Flash impossible :")
+    assert "avrdude a échoué" in body["error"]
+
+
+def test_route_flash_flashed_but_disconnected_message(cfgdir, monkeypatch):
+    monkeypatch.setattr(server, "codi6_flash", lambda port=None, *a, **k:
+                        _flash_payload(ok=False, flashed=True,
+                                       error="firmware flashé mais port non rouvert"))
+    with TestClient(server.app) as client:
+        body = client.post("/api/codi6/firmware/flash", json={}).json()
+    assert body["ok"] is False
+    assert body["flashed"] is True
+    assert "n'a pas répondu après le flash" in body["message"]
+
+
+def test_route_flash_busy_returns_409(cfgdir, monkeypatch):
+    monkeypatch.setattr(server, "codi6_flash", lambda port=None, *a, **k: {
+        "ok": False, "flashed": False, "implemented": True, "busy": True,
+        "port": None, "hex": None, "error": "un flash est déjà en cours",
+        "firmware": {},
+    })
+    with TestClient(server.app) as client:
+        response = client.post("/api/codi6/firmware/flash", json={})
+    assert response.status_code == 409
+    assert response.json()["detail"]["busy"] is True
+    assert "déjà en cours" in response.json()["detail"]["message"]
+
+
+def test_route_flash_does_not_block_the_event_loop(cfgdir, monkeypatch):
+    """Un flash lent ne doit pas geler /api/status (asyncio.to_thread)."""
+    release = threading.Event()
+
+    def slow_flash(port=None, *args, **kwargs):
+        release.wait(5.0)
+        return _flash_payload()
+
+    monkeypatch.setattr(server, "codi6_flash", slow_flash)
+    box = {}
+    with TestClient(server.app) as client:
+        worker = threading.Thread(
+            target=lambda: box.update(
+                response=client.post("/api/codi6/firmware/flash", json={})),
+            daemon=True)
+        worker.start()
+        time.sleep(0.25)
+        started = time.monotonic()
+        status = client.get("/api/status")
+        elapsed = time.monotonic() - started
+        release.set()
+        worker.join(5.0)
+    assert status.status_code == 200
+    assert elapsed < 1.5
+    assert box["response"].json()["ok"] is True
+
+
+def test_route_flash_real_without_device_is_ok_false(cfgdir):
+    """Sans avrdude/binaire/device ici : 200 + message explicite (pas 501)."""
+    with TestClient(server.app) as client:
+        response = client.post("/api/codi6/firmware/flash", json={})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is False
+    assert body["flashed"] is False
+    assert body["message"].startswith("Flash impossible :")
+    assert body["error"]
+
+
+# ═══════════════════════════════════════════════════════════════
+# 9. Génération de firmware/codi6/codi6.info.json (étage Docker)
+# ═══════════════════════════════════════════════════════════════
+
+BUILD_LOG_OK = (
+    "Sketch uses 12345 bytes (38%) of program storage space. Maximum is "
+    "32256 bytes.\nGlobal variables use 1450 bytes (70%) of dynamic memory, "
+    "leaving 598 bytes for local variables. Maximum is 2048 bytes.\n"
+)
+
+
+def _load_builder():
+    """Charge ``scripts/build_codi6_info.py`` (script hors paquet)."""
+    path = Path(__file__).resolve().parent.parent / "scripts" / \
+        "build_codi6_info.py"
+    spec = importlib.util.spec_from_file_location("build_codi6_info", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _build_inputs(tmp_path):
+    hex_path = tmp_path / "codi6.ino.hex"
+    hex_path.write_text(":00000001FF\n", encoding="ascii")
+    source = tmp_path / "codi6.ino"
+    source.write_text("// sketch CODI6\n", encoding="utf-8")
+    return hex_path, source
+
+
+def test_build_info_parses_compiler_output(tmp_path):
+    builder = _load_builder()
+    hex_path, source = _build_inputs(tmp_path)
+    info, error = builder.build_info(
+        {"version": "1.0.0", "built": False, "note": "pas compile"},
+        BUILD_LOG_OK, hex_path, source)
+    assert error is None
+    assert info["built"] is True
+    assert info["ram_bytes"] == 1450
+    assert info["flash_bytes"] == 12345
+    assert info["sha256"] == hashlib.sha256(hex_path.read_bytes()).hexdigest()
+    assert info["built_at"].endswith("Z")
+    assert "note" not in info
+    assert info["estimates"] == {
+        "ram_bytes": 1450, "ram_limit": 2048, "ram_budget_pct": 70.8,
+        "flash_bytes": 12345, "flash_limit": 32256, "flash_budget_pct": 38.3,
+    }
+
+
+def test_build_info_ram_guard_blocks(tmp_path):
+    builder = _load_builder()
+    hex_path, source = _build_inputs(tmp_path)
+    log = BUILD_LOG_OK.replace("1450 bytes", "1700 bytes")
+    info, error = builder.build_info({}, log, hex_path, source)
+    assert info is None
+    assert "RAM globale 1700 o > 1600 o" in error
+
+
+def test_build_info_flash_guard_blocks(tmp_path):
+    builder = _load_builder()
+    hex_path, source = _build_inputs(tmp_path)
+    log = BUILD_LOG_OK.replace("Sketch uses 12345 bytes", "Sketch uses 30000 bytes")
+    info, error = builder.build_info({}, log, hex_path, source)
+    assert info is None
+    assert "flash 30000 o > 28707 o" in error
+
+
+def test_build_info_unrecognised_log_fails(tmp_path):
+    builder = _load_builder()
+    hex_path, source = _build_inputs(tmp_path)
+    info, error = builder.build_info({}, "compilation terminée\n", hex_path,
+                                     source)
+    assert info is None
+    assert "non reconnue" in error
+    assert "Global variables use" in error and "Sketch uses" in error
+
+
+def test_build_info_missing_or_empty_hex_fails(tmp_path):
+    builder = _load_builder()
+    hex_path, source = _build_inputs(tmp_path)
+    hex_path.unlink()
+    info, error = builder.build_info({}, BUILD_LOG_OK, hex_path, source)
+    assert info is None
+    assert "binaire absent" in error
+    empty = tmp_path / "vide.hex"
+    empty.write_text("", encoding="ascii")
+    info, error = builder.build_info({}, BUILD_LOG_OK, empty, source)
+    assert info is None
+    assert "binaire vide" in error
+
+
+def test_build_info_cli_writes_json(tmp_path):
+    """Le script (appelé par le Dockerfile) sort 0 et écrit l'info.json."""
+    script = Path(__file__).resolve().parent.parent / "scripts" / \
+        "build_codi6_info.py"
+    hex_path, source = _build_inputs(tmp_path)
+    log = tmp_path / "build.log"
+    log.write_text(BUILD_LOG_OK, encoding="utf-8")
+    base = tmp_path / "base.json"
+    base.write_text(json.dumps({"version": "1.0.0", "built": False}),
+                    encoding="utf-8")
+    out = tmp_path / "out" / "codi6.info.json"
+    proc = subprocess.run(
+        [sys.executable, str(script), "--log", str(log), "--hex", str(hex_path),
+         "--base", str(base), "--source", str(source), "--out", str(out)],
+        capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    written = json.loads(out.read_text(encoding="utf-8"))
+    assert written["built"] is True
+    assert written["flash_bytes"] == 12345
+    assert written["ram_bytes"] == 1450
+    assert written["sha256"] == hashlib.sha256(hex_path.read_bytes()).hexdigest()
+
+    # Garde-fou : RAM hors budget → code retour 1 et aucun fichier écrit.
+    log.write_text(BUILD_LOG_OK.replace("1450 bytes", "1900 bytes"),
+                   encoding="utf-8")
+    out2 = tmp_path / "out2.json"
+    proc = subprocess.run(
+        [sys.executable, str(script), "--log", str(log), "--hex", str(hex_path),
+         "--base", str(base), "--source", str(source), "--out", str(out2)],
+        capture_output=True, text=True, check=False)
+    assert proc.returncode == 1
+    assert "garde-fou" in proc.stderr
+    assert not out2.exists()

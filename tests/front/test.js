@@ -84,7 +84,7 @@
       document.getElementById('status-text').textContent.trim().length > 0);
     check('palette rapide peuplée',
       document.querySelectorAll('#quick-colors button, #quick-colors .quick-color-btn').length > 0);
-    check('onglets = 2', document.querySelectorAll('.tab-btn').length === 2);
+    check('onglets = 4', document.querySelectorAll('.tab-btn').length === 4);
 
     const st = await stats();
     check('GET /status appelé', calls(st, '/api/status').length >= 1);
@@ -843,11 +843,526 @@
       document.documentElement.scrollWidth <= 1440, document.documentElement.scrollWidth);
   }
 
+  /* ═══ ?test=codi6 — onglet CODI6 : connecteurs, quota, temps réel, flash ═══ */
+  async function suiteCodi6() {
+    const loaded = await waitFor(() =>
+      document.querySelectorAll('#codi6-channels .codi6-ch').length === 6, 8000);
+    check('6 connecteurs rendus', loaded,
+      document.querySelectorAll('#codi6-channels .codi6-ch').length);
+    check('bouton d\'onglet CODI6 présent',
+      !!document.querySelector('.tab-btn[data-tab="codi6"]'));
+
+    document.querySelector('.tab-btn[data-tab="codi6"]').click();
+    await sleep(200);
+    check('onglet CODI6 actif',
+      document.getElementById('tab-codi6').classList.contains('active'));
+    check('4 connecteurs câblés + 2 libres',
+      document.querySelectorAll('#codi6-channels .codi6-ch:not(.idle)').length === 4 &&
+      document.querySelectorAll('#codi6-channels .codi6-ch.idle').length === 2,
+      document.querySelectorAll('#codi6-channels .codi6-ch:not(.idle)').length + '+' +
+      document.querySelectorAll('#codi6-channels .codi6-ch.idle').length);
+    check('quota initial 72 / 192 LED',
+      document.getElementById('codi6-quota-badge').textContent.trim() === '72 / 192 LED',
+      document.getElementById('codi6-quota-badge').textContent.trim());
+    check('quota : compteur texte',
+      document.getElementById('codi6-quota-text').textContent.indexOf('72') !== -1,
+      document.getElementById('codi6-quota-text').textContent);
+    check('badge statut « Connecté » (commandes acquittées)',
+      document.getElementById('codi6-badge').textContent.indexOf('Connecté') !== -1,
+      document.getElementById('codi6-badge').textContent);
+    check('port série affiché',
+      document.getElementById('codi6-status').textContent.indexOf('/dev/ttyUSB0') !== -1,
+      document.getElementById('codi6-status').textContent);
+    check('bandeau honnête (pas de readback d\'état)',
+      document.querySelector('#tab-codi6 .scope-note').textContent
+        .indexOf('ne renvoie pas son état') !== -1);
+    check('aperçu canvas présent + pastilles dessinées',
+      (function () {
+        const c = document.getElementById('codi6-preview');
+        if (!c || !c.getContext) return false;
+        const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+        let lit = 0;
+        for (let i = 0; i < d.length; i += 4) {
+          if (d[i] + d[i + 1] + d[i + 2] > 60) lit += 1;
+        }
+        return lit > 200;
+      })());
+
+    // Carte firmware
+    const fwReady = await waitFor(() =>
+      document.getElementById('codi6-btn-flash').disabled === false, 5000);
+    check('firmware embarqué détecté : bouton Installer actif', fwReady);
+    check('firmware : version + taille affichées',
+      document.getElementById('codi6-fw-info').textContent.indexOf('1.0.0') !== -1 &&
+      document.getElementById('codi6-fw-info').textContent.indexOf('12345') !== -1,
+      document.getElementById('codi6-fw-info').textContent.slice(0, 160));
+    check('firmware : badge Prêt',
+      document.getElementById('codi6-fw-badge').textContent.trim() === 'Prêt',
+      document.getElementById('codi6-fw-badge').textContent);
+    check('avertissement « ne pas débrancher »',
+      document.getElementById('codi6-firmware-card').textContent.indexOf('ne débranchez pas') !== -1);
+
+    // Repos : aucun dirty.
+    check('repos : Enregistrer désactivé',
+      document.getElementById('btn-save').disabled === true);
+
+    // 1) Nombre de LED du connecteur 2 → 36 (temps réel, débounce 400 ms).
+    const leds2 = document.getElementById('codi6-ch-2-leds');
+    leds2.value = '36';
+    leds2.dispatchEvent(new Event('input', { bubbles: true }));
+    leds2.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(800);
+    let applies = calls(await stats(), '/api/codi6/apply');
+    let last = applies[applies.length - 1];
+    check('temps réel : POST /api/codi6/apply', applies.length >= 1);
+    check('apply porte le canal 2 à 36 LED',
+      !!last && Array.isArray(last.body.channels) &&
+      last.body.channels.some((c) => Number(c.id) === 2 && Number(c.leds) === 36),
+      last && JSON.stringify(last.body.channels && last.body.channels[1]));
+    check('quota mis à jour : 90 / 192 LED',
+      document.getElementById('codi6-quota-badge').textContent.trim() === '90 / 192 LED',
+      document.getElementById('codi6-quota-badge').textContent.trim());
+    check('dirty : « CODI6 canal 2 : longueur 18 → 36 »',
+      await waitFor(() => document.getElementById('dirty-badge').title
+        .indexOf('CODI6 canal 2 : longueur 18 → 36') !== -1, 2500),
+      document.getElementById('dirty-badge').title);
+
+    // 2) Effet du connecteur 1 → arc-en-ciel.
+    const mode1 = document.getElementById('codi6-ch-1-mode');
+    mode1.value = 'rainbow';
+    mode1.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(800);
+    applies = calls(await stats(), '/api/codi6/apply');
+    last = applies[applies.length - 1];
+    check('apply porte l\'effet rainbow sur le canal 1',
+      !!last && last.body.channels.some((c) => Number(c.id) === 1 &&
+        c.effect && c.effect.mode === 'rainbow'),
+      last && JSON.stringify(last.body.channels && last.body.channels[0]));
+    check('dirty : « CODI6 canal 1 : effet Feu → Arc-en-ciel »',
+      await waitFor(() => document.getElementById('dirty-badge').title
+        .indexOf('CODI6 canal 1 : effet Feu → Arc-en-ciel') !== -1, 2500),
+      document.getElementById('dirty-badge').title);
+
+    // 3) Couleur du connecteur 1 → #112233 (pastille hex).
+    const color1 = document.getElementById('codi6-ch-1-color');
+    color1.value = '#112233';
+    color1.dispatchEvent(new Event('input', { bubbles: true }));
+    await sleep(800);
+    check('pastille hex : #112233',
+      document.getElementById('codi6-ch-1-color-hex').textContent === '#112233',
+      document.getElementById('codi6-ch-1-color-hex').textContent);
+    check('dirty : « CODI6 canal 1 : couleur #ff5000 → #112233 »',
+      await waitFor(() => document.getElementById('dirty-badge').title
+        .indexOf('CODI6 canal 1 : couleur #ff5000 → #112233') !== -1, 2500),
+      document.getElementById('dirty-badge').title);
+
+    // 4) Vitesse + luminosité (curseurs) du connecteur 3.
+    const speed3 = document.getElementById('codi6-ch-3-speed');
+    speed3.value = '80';
+    speed3.dispatchEvent(new Event('input', { bubbles: true }));
+    await sleep(800);
+    check('lecture vitesse = 80',
+      document.getElementById('codi6-ch-3-speed-val').textContent === '80',
+      document.getElementById('codi6-ch-3-speed-val').textContent);
+    applies = calls(await stats(), '/api/codi6/apply');
+    last = applies[applies.length - 1];
+    check('apply porte speed=80 sur le canal 3',
+      !!last && last.body.channels.some((c) => Number(c.id) === 3 &&
+        c.effect && Number(c.effect.speed) === 80),
+      last && JSON.stringify(last.body.channels && last.body.channels[2]));
+
+    // 5) Activer le connecteur libre 5 (D10) → 18 LED.
+    const beforeWired = document.querySelectorAll('#codi6-channels .codi6-ch.idle').length;
+    document.querySelector('#codi6-channels .codi6-ch-action[data-ch="5"]').click();
+    await sleep(800);
+    check('connecteur 5 activé (un seul libre restant)',
+      document.querySelectorAll('#codi6-channels .codi6-ch.idle').length === beforeWired - 1,
+      document.querySelectorAll('#codi6-channels .codi6-ch.idle').length);
+    check('broche D10 attribuée au connecteur 5',
+      document.querySelector('#codi6-channels .codi6-ch[data-channel="5"] .codi6-ch-pin')
+        .textContent.trim() === 'D10',
+      document.querySelector('#codi6-channels .codi6-ch[data-channel="5"] .codi6-ch-pin')
+        .textContent.trim());
+    check('quota : 108 / 192 LED après activation',
+      document.getElementById('codi6-quota-badge').textContent.trim() === '108 / 192 LED',
+      document.getElementById('codi6-quota-badge').textContent.trim());
+
+    // 6) Quota dépassé : 90 LED sur le canal 4 → le canal 5 est tronqué,
+    //    et le total ne dépasse jamais 192 (quota partagé).
+    let leds4 = document.getElementById('codi6-ch-4-leds');
+    leds4.value = '90';
+    leds4.dispatchEvent(new Event('input', { bubbles: true }));
+    await sleep(800);
+    let leds5 = document.getElementById('codi6-ch-5-leds');
+    leds5.value = '60';
+    leds5.dispatchEvent(new Event('input', { bubbles: true }));
+    await sleep(800);
+    check('quota plafonné à 192 LED (jamais dépassé)',
+      document.getElementById('codi6-quota-badge').textContent.trim() === '192 / 192 LED',
+      document.getElementById('codi6-quota-badge').textContent.trim());
+    check('quota : le connecteur 5 est tronqué à 30 LED',
+      document.getElementById('codi6-ch-5-leds').value === '30',
+      document.getElementById('codi6-ch-5-leds').value);
+    // Retour à la situation de départ (18 LED par connecteur câblé).
+    leds4 = document.getElementById('codi6-ch-4-leds');
+    leds4.value = '18';
+    leds4.dispatchEvent(new Event('input', { bubbles: true }));
+    await sleep(800);
+    leds5 = document.getElementById('codi6-ch-5-leds');
+    leds5.value = '18';
+    leds5.dispatchEvent(new Event('input', { bubbles: true }));
+    await sleep(800);
+    check('quota revenu à 108 / 192 LED',
+      document.getElementById('codi6-quota-badge').textContent.trim() === '108 / 192 LED',
+      document.getElementById('codi6-quota-badge').textContent.trim());
+    check('connecteur 5 retrouve ses 18 LED',
+      document.getElementById('codi6-ch-5-leds').value === '18',
+      document.getElementById('codi6-ch-5-leds').value);
+
+    // 7) Cadence globale → 40 i/s (temps réel + dirty).
+    const fpsEl = document.getElementById('codi6-fps');
+    fpsEl.value = '40';
+    fpsEl.dispatchEvent(new Event('input', { bubbles: true }));
+    await sleep(800);
+    applies = calls(await stats(), '/api/codi6/apply');
+    last = applies[applies.length - 1];
+    check('apply porte device.fps=40',
+      !!last && last.body.device && Number(last.body.device.fps) === 40,
+      last && JSON.stringify(last.body.device));
+    check('libellé cadence 40 i/s',
+      document.getElementById('codi6-fps-value').textContent === '40 i/s',
+      document.getElementById('codi6-fps-value').textContent);
+    check('dirty : « CODI6 : cadence 25 → 40 i/s »',
+      await waitFor(() => document.getElementById('dirty-badge').title
+        .indexOf('CODI6 : cadence 25 → 40 i/s') !== -1, 2500),
+      document.getElementById('dirty-badge').title);
+
+    // 8) Enregistrer fige la référence CODI6.
+    document.getElementById('btn-save').click();
+    await waitFor(() => document.getElementById('btn-save').disabled === true &&
+      document.getElementById('dirty-badge').hidden === true, 6000);
+    check('Enregistrer → POST /api/save',
+      calls(await stats(), '/api/save').length >= 1);
+    const savedRef = await (await fetch('/api/saved')).json();
+    check('référence : canal 2 = 36 LED',
+      !!savedRef.codi6 && savedRef.codi6.channels[1].leds === 36,
+      savedRef.codi6 && savedRef.codi6.channels[1].leds);
+    check('référence : canal 1 effet rainbow + couleur #112233',
+      savedRef.codi6.channels[0].effect.mode === 'rainbow' &&
+      savedRef.codi6.channels[0].effect.color.join(',') === '17,34,51');
+    check('après save : plus de dirty',
+      document.getElementById('btn-save').disabled === true);
+
+    // 9) Nouvelle modification → Cancel restaure la référence.
+    const leds3 = document.getElementById('codi6-ch-3-leds');
+    leds3.value = '9';
+    leds3.dispatchEvent(new Event('input', { bubbles: true }));
+    await waitFor(() => document.getElementById('btn-save').disabled === false, 3000);
+    check('nouvelle modif → dirty', document.getElementById('btn-save').disabled === false);
+    check('dirty : « CODI6 canal 3 : longueur 18 → 9 »',
+      await waitFor(() => document.getElementById('dirty-badge').title
+        .indexOf('CODI6 canal 3 : longueur 18 → 9') !== -1, 2500),
+      document.getElementById('dirty-badge').title);
+    await sleep(700);
+    document.getElementById('btn-cancel').click();
+    await waitFor(() => document.getElementById('btn-save').disabled === true &&
+      document.getElementById('dirty-badge').hidden === true, 9000);
+    check('Annuler → POST /api/restore',
+      calls(await stats(), '/api/restore').length >= 1);
+    check('Cancel restaure le canal 3 à 18 LED',
+      document.getElementById('codi6-ch-3-leds').value === '18',
+      document.getElementById('codi6-ch-3-leds').value);
+    check('Cancel restaure le canal 2 à 36 LED',
+      document.getElementById('codi6-ch-2-leds').value === '36',
+      document.getElementById('codi6-ch-2-leds').value);
+    check('Cancel restaure l\'effet arc-en-ciel du canal 1',
+      document.getElementById('codi6-ch-1-mode').value === 'rainbow',
+      document.getElementById('codi6-ch-1-mode').value);
+    check('après cancel : badge dirty masqué',
+      document.getElementById('dirty-badge').hidden === true);
+
+    // 10) Flash du firmware depuis l'UI.
+    const flashesBefore = (await stats()).codi6Flashes.length;
+    document.getElementById('codi6-btn-flash').click();
+    const flashed = await waitFor(() =>
+      document.getElementById('codi6-flash-result').classList.contains('ok'), 8000);
+    check('flash → POST /api/codi6/firmware/flash',
+      (await stats()).codi6Flashes.length > flashesBefore,
+      (await stats()).codi6Flashes.length);
+    check('résultat de succès affiché', flashed,
+      document.getElementById('codi6-flash-result').textContent);
+    check('résultat : message + durée',
+      document.getElementById('codi6-flash-result').textContent
+        .indexOf('Firmware 1.0.0 installé') !== -1 &&
+      document.getElementById('codi6-flash-result').textContent.indexOf('4.5') !== -1,
+      document.getElementById('codi6-flash-result').textContent);
+    check('toast de succès affiché', await waitFor(() => Array.prototype.some.call(
+      document.querySelectorAll('.holaf-toast__message'),
+      (el) => el.textContent.indexOf('Firmware 1.0.0 installé') !== -1), 3000),
+      Array.prototype.map.call(document.querySelectorAll('.holaf-toast__message'),
+        (el) => el.textContent).join(' | '));
+    check('progression masquée après le flash',
+      document.getElementById('codi6-flash-progress').classList.contains('hidden'));
+    check('bouton Installer réactivé après le flash',
+      await waitFor(() => document.getElementById('codi6-btn-flash').disabled === false, 4000));
+
+    check('pas de faux dirty après le flash',
+      document.getElementById('btn-save').disabled === true,
+      document.getElementById('dirty-badge').title);
+    check('page sans débordement horizontal',
+      document.documentElement.scrollWidth <= 1440, document.documentElement.scrollWidth);
+  }
+
+  /* ═══ ?test=codi6b — « F5 » : hydratation CODI6 sans faux dirty ═══ */
+  async function suiteCodi6b() {
+    const loaded = await waitFor(() =>
+      document.querySelectorAll('#codi6-channels .codi6-ch').length === 6, 8000);
+    check('F5 : 6 connecteurs rendus', loaded);
+    await sleep(300);
+    check('F5 : longueur du canal 2 réhydratée (36)',
+      document.getElementById('codi6-ch-2-leds').value === '36',
+      document.getElementById('codi6-ch-2-leds').value);
+    check('F5 : effet du canal 1 réhydraté (rainbow)',
+      document.getElementById('codi6-ch-1-mode').value === 'rainbow',
+      document.getElementById('codi6-ch-1-mode').value);
+    check('F5 : couleur du canal 1 réhydratée (#112233)',
+      document.getElementById('codi6-ch-1-color-hex').textContent === '#112233',
+      document.getElementById('codi6-ch-1-color-hex').textContent);
+    check('F5 : connecteur 5 toujours activé (1 libre)',
+      document.querySelectorAll('#codi6-channels .codi6-ch.idle').length === 1,
+      document.querySelectorAll('#codi6-channels .codi6-ch.idle').length);
+    check('F5 : quota 108 / 192 LED',
+      document.getElementById('codi6-quota-badge').textContent.trim() === '108 / 192 LED',
+      document.getElementById('codi6-quota-badge').textContent.trim());
+    check('F5 : cadence réhydratée (40 i/s)',
+      document.getElementById('codi6-fps').value === '40',
+      document.getElementById('codi6-fps').value);
+    check('F5 : aucun faux dirty (Enregistrer désactivé)',
+      document.getElementById('btn-save').disabled === true,
+      document.getElementById('dirty-badge').title);
+    check('F5 : badge dirty masqué',
+      document.getElementById('dirty-badge').hidden === true);
+    check('F5 : page sans débordement horizontal',
+      document.documentElement.scrollWidth <= 1440, document.documentElement.scrollWidth);
+  }
+
+  /* ═══ ?test=aura — onglet Carte mère (ASUS Aura · HID 0b05:18f3) ═══ */
+  async function suiteAura() {
+    const loaded = await waitFor(() =>
+      document.querySelectorAll('#aura-zones .aura-zone').length === 2, 8000);
+    check('2 zones du contrôleur rendues', loaded,
+      document.querySelectorAll('#aura-zones .aura-zone').length);
+    check('bouton d\'onglet Carte mère présent',
+      !!document.querySelector('.tab-btn[data-tab="aura"]'));
+    check('onglet CODI6 renommé « Boîtier »',
+      document.querySelector('.tab-btn[data-tab="codi6"]').textContent
+        .indexOf('Boîtier') !== -1,
+      document.querySelector('.tab-btn[data-tab="codi6"]').textContent);
+
+    document.querySelector('.tab-btn[data-tab="aura"]').click();
+    await sleep(250);
+    check('onglet Carte mère actif',
+      document.getElementById('tab-aura').classList.contains('active'));
+
+    // Colonne 1 : statut + topologie lue
+    await waitFor(() => document.getElementById('aura-badge').textContent
+      .indexOf('Détecté') !== -1, 5000);
+    check('badge statut « Détecté »',
+      document.getElementById('aura-badge').textContent.trim() === 'Détecté',
+      document.getElementById('aura-badge').textContent);
+    check('nœud hidraw élu affiché',
+      document.getElementById('aura-status').textContent.indexOf('/dev/hidraw3') !== -1,
+      document.getElementById('aura-status').textContent.slice(0, 160));
+    check('firmware affiché',
+      document.getElementById('aura-status').textContent.indexOf('AULA3-6K75-0109') !== -1);
+    check('bandeau honnête (aucun readback d\'état)',
+      document.querySelector('#tab-aura .scope-note').textContent
+        .indexOf('ne renvoie pas son état courant') !== -1);
+    const topo = document.getElementById('aura-topology').textContent;
+    check('topologie lue : 1 canal ARGB · 8 LED carte · 2 headers 12V',
+      topo.indexOf('1 canal ARGB') !== -1 && topo.indexOf('8 LED carte') !== -1 &&
+      topo.indexOf('2 headers 12V') !== -1, topo.replace(/\s+/g, ' ').trim());
+    check('topologie : source = lue sur la carte',
+      topo.indexOf('EC B0') !== -1);
+
+    // Colonne 3 : adresses matérielles + limite du canal 0
+    const zonesEl = document.getElementById('aura-zones');
+    check('adresse matérielle du canal 0',
+      zonesEl.textContent.indexOf('Aura 0b05:18f3 · canal 0') !== -1);
+    check('adresse matérielle du canal 1',
+      zonesEl.textContent.indexOf('Aura 0b05:18f3 · canal 1') !== -1);
+    check('bandeau « inclut les 2 headers RGB 12V »',
+      document.querySelector('#aura-zones .aura-zone[data-zone="0"] .aura-zone-note')
+        .textContent.indexOf('inclut les 2 headers RGB 12V') !== -1);
+    check('bouton 🧪 Identifier présent par zone',
+      document.querySelectorAll('#aura-zones .aura-zone [data-action="identify"]').length === 2);
+
+    // Contrôles du mode global (colonne 2)
+    check('sélecteur de mode : 5 modes',
+      document.querySelectorAll('#aura-mode option').length === 5,
+      document.querySelectorAll('#aura-mode option').length);
+    check('mode initial Statique',
+      document.getElementById('aura-mode').value === 'static',
+      document.getElementById('aura-mode').value);
+    check('repos : Enregistrer désactivé',
+      document.getElementById('btn-save').disabled === true,
+      document.getElementById('dirty-badge').title);
+
+    // 1) Mode → Respiration : temps réel + zones verrouillées + dirty.
+    const modeSel = document.getElementById('aura-mode');
+    modeSel.value = 'breathing';
+    modeSel.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(800);
+    let applies = calls(await stats(), '/api/aura/apply');
+    let last = applies[applies.length - 1];
+    check('temps réel : POST /api/aura/apply', applies.length >= 1);
+    check('apply porte mode=breathing',
+      !!last && last.body.mode === 'breathing',
+      last && JSON.stringify(last.body.mode));
+    check('dirty : « Aura : mode Statique → Respiration »',
+      await waitFor(() => document.getElementById('dirty-badge').title
+        .indexOf('Aura : mode Statique → Respiration') !== -1, 2500),
+      document.getElementById('dirty-badge').title);
+    check('mode dynamique : couleurs de zone désactivées',
+      document.getElementById('aura-zone-0-color').disabled === true &&
+      document.getElementById('aura-zone-0-on').disabled === true);
+    check('mode dynamique : explication affichée',
+      document.querySelector('#aura-zones .aura-zone-locked') !== null);
+
+    // 2) Retour en Statique : zones réactivées.
+    const modeSel2 = document.getElementById('aura-mode');
+    modeSel2.value = 'static';
+    modeSel2.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(800);
+    check('retour Statique : couleurs de zone réactivées',
+      document.getElementById('aura-zone-0-color').disabled === false);
+    applies = calls(await stats(), '/api/aura/apply');
+    last = applies[applies.length - 1];
+    check('apply porte mode=static',
+      !!last && last.body.mode === 'static');
+
+    // 3) Couleur de la zone 0 → #112233.
+    const color0 = document.getElementById('aura-zone-0-color');
+    color0.value = '#112233';
+    color0.dispatchEvent(new Event('input', { bubbles: true }));
+    await sleep(800);
+    check('pastille hex de la zone : #112233',
+      document.getElementById('aura-zone-0-color-hex').textContent === '#112233',
+      document.getElementById('aura-zone-0-color-hex').textContent);
+    applies = calls(await stats(), '/api/aura/apply');
+    last = applies[applies.length - 1];
+    check('apply porte la couleur de la zone 0',
+      !!last && Array.isArray(last.body.zones) &&
+      last.body.zones.some((z) => Number(z.id) === 0 &&
+        Array.isArray(z.color) && z.color[0] === 17 && z.color[1] === 34 &&
+        z.color[2] === 51),
+      last && JSON.stringify(last.body.zones && last.body.zones[0]));
+    check('dirty : « Aura zone 0 : couleur #ff0000 → #112233 »',
+      await waitFor(() => document.getElementById('dirty-badge').title
+        .indexOf('Aura zone 0 : couleur #ff0000 → #112233') !== -1, 2500),
+      document.getElementById('dirty-badge').title);
+
+    // 4) Vitesse (curseur) → dirty + apply.
+    const speed = document.getElementById('aura-speed');
+    speed.value = '80';
+    speed.dispatchEvent(new Event('input', { bubbles: true }));
+    await sleep(800);
+    check('lecture vitesse = 80',
+      document.getElementById('aura-speed-value').textContent === '80',
+      document.getElementById('aura-speed-value').textContent);
+    check('dirty : « Aura : vitesse 50 → 80 »',
+      await waitFor(() => document.getElementById('dirty-badge').title
+        .indexOf('Aura : vitesse 50 → 80') !== -1, 2500),
+      document.getElementById('dirty-badge').title);
+    applies = calls(await stats(), '/api/aura/apply');
+    last = applies[applies.length - 1];
+    check('apply porte speed=80',
+      !!last && Number(last.body.speed) === 80,
+      last && JSON.stringify(last.body.speed));
+
+    // 5) 🧪 Identification de la zone 0.
+    document.querySelector('#aura-zones [data-action="identify"][data-zone="0"]').click();
+    await sleep(500);
+    const st = await stats();
+    const identifies = calls(st, '/api/aura/identify');
+    check('POST /api/aura/identify émis', identifies.length >= 1);
+    check('identify porte zone_id=0',
+      !!identifies.length && Number(identifies[0].body.zone_id) === 0,
+      identifies.length && JSON.stringify(identifies[0].body));
+    check('toast d\'identification affiché', await waitFor(() =>
+      Array.prototype.some.call(document.querySelectorAll('.holaf-toast__message'),
+        (el) => el.textContent.indexOf('Zone 0') !== -1), 3000));
+
+    // 6) Save → la référence fige l'état Aura, le dirty retombe.
+    document.getElementById('btn-save').click();
+    await waitFor(() => document.getElementById('btn-save').disabled === true, 6000);
+    await sleep(200);
+    const stSaved = await stats();
+    const saves = calls(stSaved, '/api/save');
+    check('POST /api/save émis', saves.length >= 1);
+    check('après Save : aucun dirty',
+      document.getElementById('btn-save').disabled === true,
+      document.getElementById('dirty-badge').title);
+    check('page sans débordement horizontal',
+      document.documentElement.scrollWidth <= 1440, document.documentElement.scrollWidth);
+  }
+
+  /* ═══ ?test=aurab — « F5 » après Save : réhydratation sans faux dirty ═══ */
+  async function suiteAurab() {
+    const loaded = await waitFor(() =>
+      document.querySelectorAll('#aura-zones .aura-zone').length === 2, 8000);
+    check('F5 : zones réhydratées', loaded,
+      document.querySelectorAll('#aura-zones .aura-zone').length);
+    document.querySelector('.tab-btn[data-tab="aura"]').click();
+    await sleep(250);
+    check('F5 : onglet Carte mère actif',
+      document.getElementById('tab-aura').classList.contains('active'));
+    check('F5 : mode Statique réhydraté',
+      document.getElementById('aura-mode').value === 'static',
+      document.getElementById('aura-mode').value);
+    check('F5 : couleur de zone 0 réhydratée (#112233)',
+      document.getElementById('aura-zone-0-color').value === '#112233',
+      document.getElementById('aura-zone-0-color').value);
+    check('F5 : vitesse réhydratée (80)',
+      document.getElementById('aura-speed-value').textContent === '80',
+      document.getElementById('aura-speed-value').textContent);
+    check('F5 : aucun faux dirty (Enregistrer désactivé)',
+      document.getElementById('btn-save').disabled === true,
+      document.getElementById('dirty-badge').title);
+    check('F5 : badge dirty masqué',
+      document.getElementById('dirty-badge').hidden === true);
+    check('F5 : page sans débordement horizontal',
+      document.documentElement.scrollWidth <= 1440, document.documentElement.scrollWidth);
+  }
+
+  /* ═══ ?test=codi6-flashfail — échec avrdude affiché honnêtement ═══ */
+  async function suiteCodi6FlashFail() {
+    const ready = await waitFor(() =>
+      document.getElementById('codi6-btn-flash').disabled === false, 8000);
+    check('bouton Installer actif', ready);
+    document.getElementById('codi6-btn-flash').click();
+    const failed = await waitFor(() =>
+      document.getElementById('codi6-flash-result').classList.contains('err'), 8000);
+    check('résultat d\'échec affiché', failed,
+      document.getElementById('codi6-flash-result').textContent);
+    check('échec : message avrdude remonté',
+      document.getElementById('codi6-flash-result').textContent
+        .indexOf('programmer is not responding') !== -1,
+      document.getElementById('codi6-flash-result').textContent);
+    check('échec : toast d\'erreur', await waitFor(() => Array.prototype.some.call(
+      document.querySelectorAll('.holaf-toast__message'),
+      (el) => el.textContent.indexOf('avrdude') !== -1), 3000));
+    check('échec : bouton réactivé', await waitFor(() =>
+      document.getElementById('codi6-btn-flash').disabled === false, 4000));
+  }
+
   const suites = { '1': suiteBase, save: suiteSave, save2: suiteSave2,
                    kraken: suiteKraken, 'kraken-empty': suiteKrakenEmpty,
                    'kraken-nodevice': suiteKrakenNodevice,
                    themes: suiteThemes, anim: suiteAnim, anim2: suiteAnim2,
-                   timezone: suiteTimezone };
+                   timezone: suiteTimezone, codi6: suiteCodi6,
+                   codi6b: suiteCodi6b, 'codi6-flashfail': suiteCodi6FlashFail,
+                   aura: suiteAura, aurab: suiteAurab };
 
   window.addEventListener('load', async () => {
     const ready = await waitFor(() => window.__appReady === true, 15000);

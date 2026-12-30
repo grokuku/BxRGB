@@ -97,14 +97,26 @@ arduino-cli compile --fqbn arduino:avr:uno \
 | Poste | Taille | Note |
 |---|---|---|
 | `static CRGB leds[192]` | 576 o | UN seul tampon (quota partagé) |
-| `uint8_t fxHeat[192]` | 192 o | UNE seule table de chaleur (feu) |
+| `uint8_t fxHeat[90]` | 90 o | UNE table de chaleur (feu), indexée par la position DANS le canal |
 | `char lineBuf[96]` | 96 o | buffer de ligne (95 car. + NUL) |
 | `ChannelConfig channels[6]` | 66 o | 11 o par canal |
 | `CRGBPalette16` (feu) | 48 o | les arrêts sont en PROGMEM |
 | `fxPhase`/`fxRng`/`fxDirty`/`slices` | ~40 o | |
 | Serial (HardwareSerial) + Wire | ~157 o | objet `Serial` |
-| pile (appels + interruptions) | ~200 o | marge de manœuvre |
-| **total estimé** | **≈ 1 400 o** | soit **~68 %** des 2 048 o |
+| tables virtuelles FastLED (6 contrôleurs + Serial) | ~220 o | **omis de la 1ʳᵉ estimation** |
+| **total MESURÉ** | **1 553 o** | soit **75,8 %** des 2 048 o |
+
+Mesure réelle (`arduino-cli 1.0.4`, `arduino:avr 1.8.8`, `FastLED 3.3.3`,
+`--fqbn arduino:avr:uno`) : **18 004 o de flash (55,8 %)** et **1 553 o de RAM
+(75,8 %)**, soit **495 o de pile disponible**.
+
+> ⚠ La première estimation (~1 400 o) oubliait les ~220 o de tables
+> virtuelles que FastLED alloue pour ses 6 contrôleurs : la table de chaleur
+> `fxHeat` a donc été re-dimensionnée de 192 o (position absolue dans le
+> tampon) à 90 o (position dans le canal, `MAX_LEDS_PER_CHANNEL`) — les
+> tranches sont disjointes et le rendu est séquentiel, le comportement du feu
+> est inchangé. Sans cela la RAM mesurée était de 1 655 o (80,8 %), au-dessus
+> du garde-fou.
 
 Garde-fou de build : **RAM globale ≤ 1 600 o (78 %)**, **flash ≤ 89 %**
 (la sortie d'`arduino-cli compile` donne les deux chiffres).
@@ -112,30 +124,40 @@ Garde-fou de build : **RAM globale ≤ 1 600 o (78 %)**, **flash ≤ 89 %**
 Interdit — et absent du code : `String`, `new`/`malloc`, les tableaux
 `int[73]` du sketch d'origine (1 314 o à eux seuls).
 
-### ⚠️ Points à vérifier à la première compilation
+### ✅ Points vérifiés à la première compilation réelle
 
-1. **`addLeds(leds, offset, count)`** — la surcharge à 3 arguments
-   `addLeds<CHIPSET, DATA_PIN, ORDER>(CRGB *data, int nLedsOrOffset,
-   int nLedsIfOffset)` de FastLED : le 2ᵉ argument est un **compte** (ou un
-   offset si le 3ᵉ est non nul), pas un index de fin. C'est ce que le sketch
-   d'origine avait faux (`(18,36)` puis `(36,54)`…).
-2. **`CLEDController::setLeds(CRGB*, int)`** — mise à jour à chaud des
-   tranches. Si la version installée ne l'expose pas : `-DCODI6_USE_SETLEDS=0`
-   (voir § « Changer une longueur à chaud »).
-3. **`FastLED[c].show(leds + offset, n)`** — surcharge
-   `CLEDController::show(const CRGB* data, int nLeds, uint8_t brightness)`.
-   Si elle manque : `-DCODI6_USE_GLOBAL_SHOW=1` (repli `FastLED.show()`,
-   chaque contrôleur gardant sa propre tranche : le rendu reste correct).
-4. **Ordre des canaux = ordre des `addLeds`.** `FastLED[0]` est le canal 1
+Compilation réelle effectuée avec `arduino-cli 1.0.4` + `arduino:avr@1.8.8` +
+`FastLED@3.3.3` (les 3 points ci-dessous ont été **corrigés** à cette
+occasion) :
+
+1. **`addLeds(leds, offset, count)`** — OK : le 2ᵉ argument est un **compte**
+   (ou un offset si le 3ᵉ est non nul), pas un index de fin.
+2. **`CLEDController::setLeds(CRGB*, int)`** — présent en FastLED 3.3.3
+   (`controller.h`) : la mise à jour à chaud des tranches fonctionne
+   (`-DCODI6_USE_SETLEDS=0` reste disponible en repli).
+3. **`CLEDController::show(...)`** — ⚠ **la forme à 2 arguments n'existe
+   pas** en FastLED 3.3.3 (`no matching function for call to
+   CLEDController::show(CRGB*, const uint8_t&)`) : la surcharge
+   `show(const CRGB*, int nLeds, uint8_t brightness)` prend **toujours** le
+   3ᵉ argument. `showChannel()` passe désormais `255` (échelle neutre : la
+   luminosité du canal est déjà appliquée par `effects.h`).
+4. **Définitions manquantes** — `state.h` déclare `extern ChannelConfig
+   channels[]` et `extern uint8_t globalFps` : leurs **définitions** vivaient
+   nulle part ⇒ `undefined reference to 'channels'` à l'édition de liens.
+   Elles sont maintenant dans `codi6.ino` (juste après les `#include`).
+5. **Ordre des canaux = ordre des `addLeds`.** `FastLED[0]` est le canal 1
    (D6), `FastLED[1]` le canal 2 (D5), … Si le câblage diffère, corriger les
    `CODI6_PIN_CHx` dans `state.h`.
-5. **Taille réelle** : `arduino-cli compile` affiche RAM/flash. Si la SRAM
-   dépasse 78 %, réduire `MAX_TOTAL_LEDS` (ex. 144 → 432 o de leds + 144 o de
-   chaleur).
-6. `codi6.info.json` porte `"built": false` tant que le binaire n'a pas été
-   compilé ici (l'environnement de développement n'a ni `arduino-cli` ni
-   `avr-gcc`) : pas de `.hex`, donc `POST /api/codi6/firmware/flash` répond
-   501 (voir plus bas).
+6. **Taille réelle** : mesurée à 1 553 o de RAM / 18 004 o de flash (voir le
+   tableau ci-dessus). Si la SRAM venait à dépasser 78 %, réduire
+   `MAX_TOTAL_LEDS` (ex. 144 → 432 o de leds).
+7. `codi6.info.json` porte `"built": false` **dans le dépôt** (l'environnement
+   de développement n'a ni `arduino-cli` ni `avr-gcc`) : pas de `.hex`, donc
+   `POST /api/codi6/firmware/flash` échoue proprement (message explicite, et
+   bouton « Installer le firmware » grisé dans l'onglet CODI6). L'**image
+   Docker** compile le firmware (étage `codi6-firmware`) et embarque
+   `build/codi6.ino.hex` + un `codi6.info.json` régénéré (`built: true`) —
+   voir « Flash depuis l'UI » plus bas.
 
 ## Protocole série
 
@@ -273,10 +295,44 @@ La luminosité (`0..100`) est appliquée par canal après le rendu
 Le compteur d'animation avance d'un pas par trame : `GLOBAL FPS` règle donc
 la cadence **et** la vitesse ressentie des animations.
 
-## Flash depuis l'UI (vague 2)
+## Flash depuis l'UI
 
-`POST /api/codi6/firmware/flash` est un **squelette** : il répond 501 tant
-qu'aucun binaire n'est disponible. Le jour où le `.hex` est compilé :
+Le firmware est compilé **dans l'image Docker** (étage `codi6-firmware` du
+`Dockerfile`) : `arduino-cli` + core `arduino:avr` + bibliothèque
+`FastLED@3.3.3`, puis `arduino-cli compile --fqbn arduino:avr:uno`. Le
+binaire produit est copié dans l'image finale sous
+`firmware/codi6/build/codi6.ino.hex` (l'emplacement lu par
+`ballistix/codi6.py:FIRMWARE_HEX_CANDIDATES`) avec un `codi6.info.json`
+régénéré par `scripts/build_codi6_info.py` (`built: true`, `sha256`,
+`built_at`, tailles réelles).
+
+Le garde-fou de build est **bloquant et porte sur la SORTIE** du compilateur
+(le code retour ne prouve rien) : `Global variables use N bytes` doit rester
+≤ 1 600 o et `Sketch uses M bytes` ≤ 89 % de 32 256 o (28 707 o) ; une ligne
+absente = échec, un binaire absent ou vide = échec.
+
+Depuis l'onglet **CODI6** (carte « Firmware »), le bouton « Installer le
+firmware » appelle `POST /api/codi6/firmware/flash` :
+
+1. le daemon **ferme le port série** (il est exclusif et avrdude a besoin du
+   DTR pour entrer dans le bootloader) ;
+2. `avrdude -c arduino -p m328p -P <port> -b 115200 -U flash:w:<hex>:i`
+   (`-c arduino` = STK500 piloté par le DTR, ce que fait l'IDE Arduino pour
+   un UNO à bootloader optiboot) ;
+3. le port est **rouvert** et l'état mémoire est **ré-appliqué**
+   (`codi6_connect` → `PING`/`PONG` puis poussée forcée) : le MCU a redémarré,
+   son état est inconnu — comme après un reset DTR.
+
+Seul le `.hex` **embarqué dans l'image** peut être flashé : un chemin hors de
+`firmware/codi6/` est refusé et un champ `hex`/`file` du corps de requête est
+ignoré (aucun binaire fourni par l'appelant n'est accepté).
+
+Prérequis matériels : le device doit être visible dans le conteneur (le
+`docker-compose.yml` monte `/dev:/dev`), `avrdude` est installé dans l'image
+finale, et l'utilisateur a les droits sur `/dev/ttyUSB*` (root dans le
+conteneur par défaut).
+
+En développement (hors image) :
 
 ```sh
 arduino-cli compile --fqbn arduino:avr:uno firmware/codi6 \
@@ -285,6 +341,3 @@ arduino-cli compile --fqbn arduino:avr:uno firmware/codi6 \
 avrdude -c arduino -p m328p -P /dev/ttyUSB0 -b 115200 \
         -U flash:w:firmware/codi6/build/codi6.ino.hex:i
 ```
-
-Le daemon ferme le port avant le flash (le port série est exclusif), flashe,
-se reconnecte puis ré-applique l'état mémoire (`codi6_apply_state`).

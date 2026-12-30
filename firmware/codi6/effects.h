@@ -3,8 +3,8 @@
 // Contraintes : ATmega328P, 2 Ko de SRAM. On n'embarque PAS les 9 tableaux
 // `int[73]` du sketch d'origine (1 314 octets de SRAM à eux seuls !) :
 // l'effet « feu » est ré-implémenté avec UNE table de chaleur
-// `uint8_t fxHeat[MAX_TOTAL_LEDS]` (192 o, indexée par la position
-// ABSOLUE dans le tampon partagé), une palette 16 couleurs et un
+// `uint8_t fxHeat[MAX_LEDS_PER_CHANNEL]` (90 o, indexée par la position
+// DANS le canal), une palette 16 couleurs et un
 // générateur pseudo-aléatoire local par canal (xorshift16, aucune table,
 // aucune division).
 //
@@ -37,9 +37,15 @@ DEFINE_GRADIENT_PALETTE(codi6_fire_gp) {
 const CRGBPalette16 codi6_fire_palette(codi6_fire_gp);
 
 // ── État d'animation ───────────────────────────────────────────────
-// UNE seule table de chaleur pour tout le tampon : le canal `c` occupe
-// fxHeat[offset .. offset+n[. 192 o.
-static uint8_t fxHeat[MAX_TOTAL_LEDS];
+// UNE seule table de chaleur, indexée par la position DANS LE CANAL
+// (0..n-1, n <= MAX_LEDS_PER_CHANNEL) — PAS par la position absolue dans
+// le tampon partagé : les tranches des canaux sont disjointes dans
+// `leds[]` et le rendu est séquentiel (un canal à la fois). Elle est donc
+// dimensionnée par la borne d'UN canal (90 o) au lieu du quota total
+// (192 o). Mesuré au premier build réel : 192 o de table + 576 o de `leds`
+// + 157 o de `Serial` + 96 o de tampon de ligne + ~220 o de tables
+// virtuelles FastLED dépassaient le budget de 1 600 o de RAM globale.
+static uint8_t fxHeat[MAX_LEDS_PER_CHANNEL];
 // phase d'animation 16 bits, par canal (rainbow / breathe / chase).
 static uint16_t fxPhase[MAX_CHANNELS];
 // graine du générateur pseudo-aléatoire local (feu) — jamais 0,
@@ -72,12 +78,12 @@ static inline uint8_t fxRandom(uint8_t ch, uint8_t bound) {
 }
 
 // ── Remise à zéro de l'état d'animation ────────────────────────────
-// `offset`/`n` = tranche du canal : on n'efface que SA zone de chaleur.
+// `offset`/`n` = tranche du canal dans `leds[]` ; la table de chaleur est
+// locale au canal (indexée 0..n-1) → on efface fxHeat[0..n[.
 void effectsResetSlice(uint16_t offset, uint8_t n) {
-  for (uint8_t i = 0; i < n; i++) {
-    if ((uint16_t)(offset + i) < MAX_TOTAL_LEDS) {
-      fxHeat[offset + i] = 0;
-    }
+  (void)offset;   // conservé pour la signature : la table est par canal
+  for (uint8_t i = 0; i < n && i < MAX_LEDS_PER_CHANNEL; i++) {
+    fxHeat[i] = 0;
   }
 }
 
@@ -178,8 +184,9 @@ static void fxChase(const ChannelConfig *cfg, uint8_t ch, CRGB *out,
 }
 
 // `fire` : champ de chaleur (Fire2012 compressé, 0 table de 73 entiers).
-// La table de chaleur est PARTAGÉE et indexée par la position absolue :
-// le canal `ch` utilise fxHeat[offset .. offset+n[.
+// La table de chaleur est PARTAGÉE entre les canaux mais indexée par la
+// position DANS LE CANAL (0..n-1) : le rendu est séquentiel, chaque canal
+// repart de sa propre base de feu.
 //
 //   1. refroidissement : chaque cellule perd une quantité aléatoire ;
 //   2. diffusion : la chaleur remonte d'une cellule ;
@@ -187,7 +194,11 @@ static void fxChase(const ChannelConfig *cfg, uint8_t ch, CRGB *out,
 //   4. rendu : heat → palette 16 couleurs.
 static void fxFire(const ChannelConfig *cfg, uint8_t ch, CRGB *out,
                    uint16_t offset, uint8_t n, uint8_t level) {
-  uint8_t *heat = &fxHeat[offset];
+  (void)offset;                 // la table de chaleur est locale au canal
+  if (n > MAX_LEDS_PER_CHANNEL) {
+    n = MAX_LEDS_PER_CHANNEL;   // borne dure : aucun débordement possible
+  }
+  uint8_t *heat = fxHeat;
 
   if (n < 2) {
     // Une seule LED : pas de diffusion possible, on rend une braise.

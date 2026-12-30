@@ -79,5 +79,21 @@ PID="$(start_server)"; sleep 0.5
 run_mode "tz=empty&test=timezone" "timezone-fallback"
 stop_server "$PID"
 
+echo "── Scénario onglet CODI6 (connecteurs, quota, temps réel, flash) ──"
+PID="$(start_server)"; sleep 0.5
+run_mode "test=codi6" "codi6"
+run_mode "test=codi6b" "codi6b"
+stop_server "$PID"
+
+PID="$(start_server)"; sleep 0.5
+run_mode "codi6=flashfail&test=codi6-flashfail" "codi6-flashfail"
+stop_server "$PID"
+
+echo "── Scénario onglet Carte mère (Aura : zones, mode global, identification) ──"
+PID="$(start_server)"; sleep 0.5
+run_mode "test=aura" "aura"
+run_mode "test=aurab" "aurab"
+stop_server "$PID"
+
 if [ "$FAIL" -eq 0 ]; then echo "✅ Tous les scénarios sont verts."; else echo "❌ Au moins un scénario a échoué."; fi
 exit "$FAIL"

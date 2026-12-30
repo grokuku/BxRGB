@@ -156,6 +156,239 @@ function mockCycle(effect, params, speed) {
   return Math.round((base / s) * 10000) / 10000;
 }
 
+/** Section `codi6` par défaut — miroir de ballistix/config.py:DEFAULT_CONFIG.
+   4 connecteurs câblés (18 LED chacun) + 2 libres (0 LED), quota 192. */
+function codi6DefaultSection() {
+  const effect = (mode) => ({
+    mode: mode, color: [255, 80, 0], color2: [255, 0, 0],
+    speed: 50, brightness: 60, direction: 'fwd',
+  });
+  const labels = ['Ventilo 1', 'Ventilo 2', 'Ventilo 3',
+    'Façade Lian Li Lancool II', 'Connecteur 5 (non câblé)',
+    'Connecteur 6 (non câblé)'];
+  const pins = [6, 5, 3, 9, null, null];
+  const channels = labels.map((label, i) => ({
+    id: i + 1, label: label, pin: pins[i], wired: i < 4,
+    leds: i < 4 ? 18 : 0,
+    effect: effect(i < 4 ? 'fire' : 'off'),
+  }));
+  return {
+    enabled: true, port: null, baudrate: 115200,
+    device: { max_channels: 6, max_total_leds: 192,
+              max_leds_per_channel: 90, fps: 25 },
+    channels: channels,
+  };
+}
+
+/** Normalisation minimale (miroir de config.normalize_codi6). */
+function normalizeCodi6Mock(section) {
+  const src = (section && typeof section === 'object') ? section : {};
+  const defaults = codi6DefaultSection();
+  const device = Object.assign({}, defaults.device, src.device || {});
+  const maxLeds = Number(device.max_leds_per_channel) || 90;
+  const quota = Number(device.max_total_leds) || 192;
+  const incoming = {};
+  (Array.isArray(src.channels) ? src.channels : []).forEach((ch, i) => {
+    if (!ch || typeof ch !== 'object') return;
+    const id = parseInt(ch.id, 10) || (i + 1);
+    if (id >= 1 && id <= 6 && !incoming[id]) incoming[id] = ch;
+  });
+  const modes = ['off', 'static', 'rainbow', 'breathe', 'chase', 'fire'];
+  const clamp = (v, lo, hi, d) => {
+    const n = parseInt(v, 10);
+    return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : d;
+  };
+  let remaining = quota;
+  const channels = [];
+  for (let id = 1; id <= 6; id++) {
+    const fb = defaults.channels[id - 1];
+    const entry = incoming[id] || {};
+    const wired = entry.wired === undefined ? fb.wired : !!entry.wired;
+    const eff = Object.assign({}, fb.effect, entry.effect || {});
+    let leds = wired ? clamp(entry.leds, 0, maxLeds, fb.leds) : 0;
+    leds = Math.max(0, Math.min(leds, remaining));
+    remaining -= leds;
+    channels.push({
+      id: id,
+      label: typeof entry.label === 'string' && entry.label ? entry.label : fb.label,
+      pin: wired ? (entry.pin === undefined ? fb.pin : entry.pin) : null,
+      wired: wired,
+      leds: leds,
+      effect: {
+        mode: modes.indexOf(eff.mode) !== -1 ? eff.mode : 'off',
+        color: Array.isArray(eff.color) ? eff.color.slice(0, 3) : [255, 80, 0],
+        color2: Array.isArray(eff.color2) ? eff.color2.slice(0, 3) : [255, 0, 0],
+        speed: clamp(eff.speed, 0, 100, 50),
+        brightness: clamp(eff.brightness, 0, 100, 60),
+        direction: eff.direction === 'rev' ? 'rev' : 'fwd',
+      },
+    });
+  }
+  return {
+    enabled: src.enabled === undefined ? true : !!src.enabled,
+    port: src.port === undefined ? null : src.port,
+    baudrate: 115200,
+    device: device,
+    channels: channels,
+  };
+}
+
+/** Section `aura` par défaut — miroir de ballistix/config.py:DEFAULT_CONFIG.
+   Topologie : 1 canal ARGB · 8 LED soudées · 2 headers 12 V (lue sur EC B0). */
+function auraDefaultSection() {
+  return {
+    enabled: true,
+    device: { vid: '0b05', pid: '18f3', hidraw: null },
+    board: 'ASUS TUF Gaming X570-PLUS',
+    firmware: 'AULA3-6K75-0109',
+    mode: 'static',
+    color: [255, 0, 0],
+    speed: 50,
+    brightness: 100,
+    zones: [
+      { id: 0, key: 'mb-board', kind: 'board',
+        label: 'LED soudées (+ headers RGB 12V)', on: true, color: [255, 0, 0] },
+      { id: 1, key: 'mb-argb1', kind: 'argb', label: 'Header ARGB Gen2',
+        on: false, color: [0, 0, 0], leds: 0 },
+    ],
+    topology: { argb_channels: 1, onboard_leds: 8,
+                rgb12v_headers: 2, mainboard_leds: 10 },
+    commit_nvram: false,
+  };
+}
+
+/** Normalisation minimale (miroir de config.normalize_aura). */
+function normalizeAuraMock(section) {
+  const src = (section && typeof section === 'object') ? section : {};
+  const def = auraDefaultSection();
+  const clamp = (v, lo, hi, d) => {
+    const n = parseInt(v, 10);
+    return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : d;
+  };
+  const triplet = (v, fb) => [0, 1, 2].map((i) =>
+    clamp(Array.isArray(v) ? v[i] : fb[i], 0, 255, fb[i]));
+  const modes = ['off', 'static', 'breathing', 'cycle', 'rainbow'];
+  const topology = (src.topology && typeof src.topology === 'object')
+    ? {
+      argb_channels: clamp(src.topology.argb_channels, 0, 8, 0),
+      onboard_leds: clamp(src.topology.onboard_leds, 0, 1024, 0),
+      rgb12v_headers: clamp(src.topology.rgb12v_headers, 0, 1024, 0),
+      mainboard_leds: clamp(src.topology.mainboard_leds, 0, 1024, 0),
+    } : null;
+  const incoming = {};
+  (Array.isArray(src.zones) ? src.zones : []).forEach((z, i) => {
+    if (!z || typeof z !== 'object') return;
+    const id = clamp(z.id, 0, 8, i);
+    if (!incoming[id]) incoming[id] = z;
+  });
+  let highest = Math.max(1, ...Object.keys(incoming).map((k) => Number(k)));
+  if (topology) highest = Math.max(highest, topology.argb_channels);
+  const zones = [];
+  for (let id = 0; id <= highest; id++) {
+    const fb = def.zones[id] || { id: id, key: 'mb-argb' + id, kind: 'argb',
+      label: 'Header ARGB ' + id, on: false, color: [0, 0, 0], leds: 0 };
+    const z = incoming[id] || {};
+    const zone = {
+      id: id,
+      key: typeof z.key === 'string' && z.key ? z.key : fb.key,
+      kind: id === 0 ? 'board' : 'argb',
+      label: typeof z.label === 'string' && z.label ? z.label : fb.label,
+      on: z.on === undefined ? !!fb.on : !!z.on,
+      color: triplet(z.color, id === 0 ? [255, 0, 0] : [0, 0, 0]),
+    };
+    if (id !== 0) zone.leds = clamp(z.leds, 0, 500, 0);
+    zones.push(zone);
+  }
+  const dev = (src.device && typeof src.device === 'object') ? src.device : {};
+  return {
+    enabled: src.enabled === undefined ? true : !!src.enabled,
+    device: {
+      vid: '0b05', pid: '18f3',
+      hidraw: typeof dev.hidraw === 'string' && dev.hidraw.startsWith('/dev/')
+        ? dev.hidraw : null,
+    },
+    board: typeof src.board === 'string' && src.board ? src.board : def.board,
+    firmware: typeof src.firmware === 'string' && src.firmware ? src.firmware : null,
+    mode: modes.indexOf(src.mode) !== -1 ? src.mode : 'static',
+    color: triplet(src.color, [255, 0, 0]),
+    speed: clamp(src.speed, 0, 100, 50),
+    brightness: clamp(src.brightness, 0, 100, 100),
+    zones: zones,
+    topology: topology,
+    commit_nvram: !!src.commit_nvram,
+  };
+}
+
+/** Zones effectives du contrôleur (miroir de ballistix/aura.py:aura_zones). */
+function auraZonesMock(section) {
+  const topo = section.topology || {};
+  const fixed = (topo.onboard_leds || 0) + (topo.rgb12v_headers || 0);
+  const ar32 = String(section.firmware || '').indexOf('AULA3-AR32') === 0;
+  const out = [];
+  let slot = 0;
+  if (fixed > 0 || topo.argb_channels === undefined) {
+    const zone = section.zones[0] || {};
+    const channel = ar32 ? (topo.argb_channels || 0) : 0;
+    out.push({
+      zone_id: 0, kind: 'board', label: zone.label || 'LED soudées',
+      slots: fixed || 1, slot_start: 0, effect_channel: channel,
+      address: 'Aura 0b05:18f3 · canal ' + channel,
+      includes_12v_headers: topo.rgb12v_headers || 0,
+      onboard_leds: topo.onboard_leds === undefined ? null : topo.onboard_leds,
+    });
+    slot = fixed || 1;
+  }
+  (topo.argb_channels || 0) && Array.from({ length: topo.argb_channels })
+    .forEach((_, i) => {
+      const zone = section.zones[i + 1] || {};
+      const channel = ar32 ? i : (fixed > 0 ? i + 1 : i);
+      out.push({
+        zone_id: i + 1, kind: 'argb', label: zone.label || ('Header ARGB ' + (i + 1)),
+        slots: 1, slot_start: slot + i, effect_channel: channel,
+        address: 'Aura 0b05:18f3 · canal ' + channel,
+        includes_12v_headers: 0, onboard_leds: null,
+      });
+    });
+  return out;
+}
+
+/** Fusion d'un patch de zones Aura (par id). */
+function mergeAuraZones(base, patch) {
+  const byId = {};
+  (base || []).forEach((z) => { byId[z.id] = JSON.parse(JSON.stringify(z)); });
+  (Array.isArray(patch) ? patch : []).forEach((entry) => {
+    if (!entry || typeof entry !== 'object') return;
+    const id = parseInt(entry.id, 10);
+    if (!Number.isFinite(id)) return;
+    const target = byId[id] || { id: id };
+    Object.keys(entry).forEach((key) => { if (key !== 'id') target[key] = entry[key]; });
+    byId[id] = target;
+  });
+  return Object.keys(byId).map((k) => byId[k]).sort((a, b) => a.id - b.id);
+}
+
+/** Fusion d'un patch de canaux (par id, `effect` clé par clé). */
+function mergeCodi6Channels(base, patch) {
+  const byId = {};
+  (base || []).forEach((ch) => { byId[ch.id] = JSON.parse(JSON.stringify(ch)); });
+  (Array.isArray(patch) ? patch : []).forEach((entry) => {
+    if (!entry || typeof entry !== 'object') return;
+    const id = parseInt(entry.id, 10);
+    if (!Number.isFinite(id)) return;
+    const target = byId[id] || { id: id };
+    Object.keys(entry).forEach((key) => {
+      if (key === 'id') return;
+      if (key === 'effect' && entry.effect && typeof entry.effect === 'object') {
+        target.effect = Object.assign({}, target.effect || {}, entry.effect);
+      } else {
+        target[key] = entry[key];
+      }
+    });
+    byId[id] = target;
+  });
+  return Object.keys(byId).map((k) => byId[k]).sort((a, b) => a.id - b.id);
+}
+
 function freshState() {
   const makeColors = (base) =>
     Array.from({ length: 8 }, (_, i) => [(base[0] + i * 7) & 255, base[1], (base[2] + i * 3) & 255]);
@@ -165,9 +398,10 @@ function freshState() {
     { id: 'stick_1', bus_num: 0, address: 0x31, num_leds: 8,
       brightness: 200, version: 'A1', colors: makeColors([200, 10, 40]) },
   ];
+  const codi6 = codi6DefaultSection();
   return {
     sticks,
-    saved: savedPayload(sticks),
+    saved: savedPayload(sticks, codi6),
     animation: {
       running: false, mode: 'static', effect: null,
       speed: 1.0, framerate: 24, refresh: 20,
@@ -180,6 +414,11 @@ function freshState() {
                options: ['cpu', 'gpu', 'ram', 'vram', 'disks', 'liquid'],
                interval: 10.0 },
     galleryFiles: [],
+    codi6: codi6,
+    aura: auraDefaultSection(),
+    auraIdentify: [],
+    codi6Flashes: [],
+    codi6FlashFails: false,
     themesParam: '3',
     animParam: null,
     tzParam: null,
@@ -190,7 +429,7 @@ function freshState() {
   };
 }
 
-function savedPayload(sticks) {
+function savedPayload(sticks, codi6) {
   const colors = {};
   sticks.forEach((s) => { colors[s.id] = s.colors.map((c) => c.slice()); });
   return {
@@ -212,6 +451,12 @@ function savedPayload(sticks) {
                  options: ['cpu', 'gpu', 'ram', 'vram', 'disks', 'liquid'],
                  interval: 10.0 },
     },
+    // Référence CODI6 (le boîtier n'a aucun readback : c'est la seule
+    // connaissance de l'état de repos).
+    codi6: JSON.parse(JSON.stringify(codi6 || codi6DefaultSection())),
+    // Référence Aura (carte mère) : même modèle, le contrôleur ne renvoie
+    // ni mode ni couleur courants.
+    aura: JSON.parse(JSON.stringify(auraDefaultSection())),
   };
 }
 
@@ -339,6 +584,8 @@ async function handleApi(req, res, u) {
         lcd: Object.assign({}, S.lcd),
         display: Object.assign({}, S.display),
       },
+      codi6: JSON.parse(JSON.stringify(S.codi6)),
+      aura: JSON.parse(JSON.stringify(S.aura)),
     };
     return json(res, 200, { status: 'ok', reference: S.saved });
   }
@@ -364,6 +611,10 @@ async function handleApi(req, res, u) {
       ? mockCycle(restoredEffect, S.animation.params, S.animation.speed) : null;
     Object.assign(S.lcd, S.saved.kraken.lcd);
     Object.assign(S.display, S.saved.kraken.display);
+    // CODI6 : l'état « courant » (mémoire serveur) revient à la référence.
+    if (S.saved.codi6) S.codi6 = JSON.parse(JSON.stringify(S.saved.codi6));
+    // Aura : idem (le restore ré-émet 1 à 3 trames côté backend).
+    if (S.saved.aura) S.aura = JSON.parse(JSON.stringify(S.saved.aura));
     return json(res, 200, { status: 'ok', reference: S.saved });
   }
 
@@ -573,6 +824,173 @@ async function handleApi(req, res, u) {
     return sendFixture(res, 'preview.png', 'image/png', 640, 640);
   }
 
+  /* ── CODI6 (contrôleur ARGB Gelid · Arduino UNO CH340) ──────── */
+  if (p === '/api/codi6/status' && req.method === 'GET') {
+    return json(res, 200, {
+      available: true,
+      detected: true,
+      port: '/dev/ttyUSB0',
+      connected: true,
+      firmware: '1.0.0',
+      channels: S.codi6.channels,
+      error: null,
+    });
+  }
+  if (p === '/api/codi6/settings' && req.method === 'GET') {
+    return json(res, 200, S.codi6);
+  }
+  if (p === '/api/codi6/apply' && req.method === 'POST') {
+    // Miroir du backend : fusion par id + normalisation (bornes, quota) ;
+    // la poussée série est acquittée (le mock simule un boîtier connecté).
+    let section = JSON.parse(JSON.stringify(S.codi6));
+    if (body.device && typeof body.device === 'object') {
+      section.device = Object.assign({}, section.device, body.device);
+    }
+    if (body.fps !== undefined) {
+      section.device = Object.assign({}, section.device, { fps: body.fps });
+    }
+    if (Array.isArray(body.channels)) {
+      section.channels = mergeCodi6Channels(section.channels, body.channels);
+    }
+    S.codi6 = normalizeCodi6Mock(section);
+    return json(res, 200, {
+      status: 'ok',
+      settings: S.codi6,
+      push: { ok: true, sent: ['OK'], errors: [], queued: 1, async: false,
+              unchanged: false },
+    });
+  }
+  if (p === '/api/codi6/channels' && req.method === 'POST') {
+    if (!Array.isArray(body.channels)) {
+      return json(res, 400, { detail: "Champ 'channels' (liste) requis" });
+    }
+    const section = JSON.parse(JSON.stringify(S.codi6));
+    section.channels = mergeCodi6Channels(section.channels, body.channels);
+    S.codi6 = normalizeCodi6Mock(section);
+    return json(res, 200, { status: 'ok', settings: S.codi6,
+      push: { ok: true, sent: ['OK'], errors: [], queued: 1 } });
+  }
+  if (p === '/api/codi6/firmware/info' && req.method === 'GET') {
+    return json(res, 200, {
+      version: '1.0.0',
+      sha256: 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90',
+      built_at: '2026-01-02T03:04:05Z',
+      built: true,
+      ram_bytes: 1450,
+      flash_bytes: 12345,
+      source_sha256: '55046fcec442142a8059034ac255cb7339977d4623606636fe0ed8631f6bf5fc',
+      max_channels: 6,
+      max_total_leds: 192,
+      max_leds_per_channel: 90,
+      memory_model: 'shared_quota',
+      protocol_version: '1.0.0',
+      board_pins: { ch1: 6, ch2: 5, ch3: 3, ch4: 9, ch5: 10, ch6: 11 },
+      path: '/app/firmware/codi6/codi6.info.json',
+      hex_present: true,
+      hex_path: '/app/firmware/codi6/build/codi6.ino.hex',
+      avrdude: '/usr/bin/avrdude',
+      error: null,
+    });
+  }
+  if (p === '/api/codi6/firmware/flash' && req.method === 'POST') {
+    S.codi6Flashes.push({ at: Date.now(), body: body });
+    if (S.codi6FlashFails) {
+      return json(res, 200, {
+        ok: false, flashed: false, implemented: true, busy: false,
+        port: '/dev/ttyUSB0', hex: '/app/firmware/codi6/build/codi6.ino.hex',
+        duration_s: 3.2, returncode: 1,
+        message: 'Flash impossible : avrdude a échoué (code 1) : ' +
+                 'avrdude: stk500_recv(): programmer is not responding',
+        error: 'avrdude a échoué (code 1) : ' +
+               'avrdude: stk500_recv(): programmer is not responding',
+      });
+    }
+    return json(res, 200, {
+      ok: true, flashed: true, implemented: true, busy: false,
+      port: '/dev/ttyUSB0', hex: '/app/firmware/codi6/build/codi6.ino.hex',
+      duration_s: 4.5, returncode: 0,
+      message: 'Firmware 1.0.0 installé (12345 octets) en 4.5 s',
+      error: null,
+      reconnect: { ok: true, connected: true, port: '/dev/ttyUSB0',
+                   firmware: '1.0.0', error: null },
+    });
+  }
+
+  /* ── Aura (contrôleur ASUS de la carte mère · HID 0b05:18f3) ── */
+  if (p === '/api/aura/status' && req.method === 'GET') {
+    const zones = auraZonesMock(S.aura);
+    return json(res, 200, {
+      available: true,
+      detected: true,
+      hidraw: '/dev/hidraw3',
+      hidraw_source: 'probe',
+      firmware: S.aura.firmware,
+      topology: S.aura.topology,
+      topology_source: S.aura.topology ? 'hidraw' : null,
+      candidates: [
+        { node: '/dev/hidraw3', name: 'ASUS AURA LED Controller',
+          interface: 'input2', hid_id: '0003:00000B05:000018F3' },
+        { node: '/dev/hidraw4', name: 'ASUS AURA LED Controller',
+          interface: 'input3', hid_id: '0003:00000B05:000018F3' },
+      ],
+      probed: [
+        { node: '/dev/hidraw3', is_aura: true, responded: true, error: null },
+        { node: '/dev/hidraw4', is_aura: false, responded: false,
+          error: 'écriture refusée sur /dev/hidraw4 : EIO' },
+      ],
+      zones: zones,
+      board: S.aura.board,
+      mode: S.aura.mode,
+      commit_nvram: !!S.aura.commit_nvram,
+      limits: { dynamic_modes_are_global: true, no_readback: true },
+      last_push: null,
+      error: null,
+    });
+  }
+  if (p === '/api/aura/settings' && req.method === 'GET') {
+    return json(res, 200, S.aura);
+  }
+  if (p === '/api/aura/zones' && req.method === 'GET') {
+    return json(res, 200, { zones: auraZonesMock(S.aura) });
+  }
+  if (p === '/api/aura/apply' && req.method === 'POST') {
+    const section = JSON.parse(JSON.stringify(S.aura));
+    ['mode', 'color', 'speed', 'brightness', 'commit_nvram', 'board',
+      'firmware', 'topology'].forEach((key) => {
+      if (body[key] !== undefined) section[key] = body[key];
+    });
+    if (body.device && typeof body.device === 'object') {
+      section.device = Object.assign({}, section.device, body.device);
+    }
+    if (Array.isArray(body.zones)) {
+      section.zones = mergeAuraZones(section.zones, body.zones);
+    }
+    const before = JSON.stringify(S.aura);
+    S.aura = normalizeAuraMock(section);
+    const unchanged = JSON.stringify(S.aura) === before;
+    return json(res, 200, {
+      status: 'ok',
+      settings: S.aura,
+      push: {
+        ok: true, written: unchanged ? 0 : 2, sent: [], errors: [],
+        acknowledged: false, unchanged: unchanged, queued: unchanged ? 0 : 2,
+        async: false, hidraw: '/dev/hidraw3',
+      },
+    });
+  }
+  if (p === '/api/aura/identify' && req.method === 'POST') {
+    const zoneId = parseInt(body.zone_id, 10);
+    const zones = S.aura.zones || [];
+    if (!Number.isFinite(zoneId) || zoneId < 0 || zoneId >= zones.length) {
+      return json(res, 400, { detail: 'zone ' + body.zone_id + ' inconnue du contrôleur' });
+    }
+    S.auraIdentify.push({ at: Date.now(), zone_id: zoneId });
+    return json(res, 200, {
+      ok: true, zone_id: zoneId, seconds: 8.0, written: 2, errors: [],
+      error: null, acknowledged: false,
+    });
+  }
+
   if (p === '/api/kraken/themes' && req.method === 'GET') {
     const cat = catalogForRequest();
     const themes = cat.palettes.map((x) => ({
@@ -665,6 +1083,9 @@ function serveStatic(req, res, u) {
     // Mémorise ?tz=empty : catalogue de fuseaux vide (repli front).
     const tzParam = u.searchParams.get('tz');
     if (tzParam) S.tzParam = tzParam;
+    // Mémorise ?codi6=flashfail : simule un échec avrdude au flash.
+    const codi6Param = u.searchParams.get('codi6');
+    if (codi6Param) S.codi6FlashFails = codi6Param === 'flashfail';
     let html = fs.readFileSync(file, 'utf8');
     html = html.replace('</head>',
       '<script src="/__test.js"></script></head>');
@@ -715,6 +1136,8 @@ const server = http.createServer((req, res) => {
       thumbRequests: S.thumbRequests,
       previewGenerations: S.previewGenerations,
       themesParam: S.themesParam,
+      codi6Flashes: S.codi6Flashes,
+      auraIdentify: S.auraIdentify,
     });
   }
   if (u.pathname === '/__test.js') {

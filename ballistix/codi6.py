@@ -28,13 +28,15 @@ commande) : voir ``firmware/codi6/README.md``.
 
 import copy
 import glob
+import hashlib
 import json
 import logging
 import shutil
+import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 _logger = logging.getLogger(__name__)
 
@@ -61,7 +63,11 @@ MAX_LEDS_PER_CHANNEL = 90     # MAX_LEDS_PER_CHANNEL : borne d'UN canal
 MAX_LINE = 95                 # longueur maximale d'une commande
 ACK_FRESH_SECONDS = 30.0      # « acquittée récemment » (fenêtre de fraîcheur)
 READ_POLL = 0.005             # pas de scrutation du port (s)
-FLASH_TIMEOUT = 120.0         # borne d'un avrdude (vague 2)
+FLASH_TIMEOUT = 120.0         # borne d'un avrdude
+FLASH_RECONNECT_TIMEOUT = 10.0  # attente du PING/PONG après un flash (s)
+AVRDUDE_PROGRAMMER = "arduino"  # bootloader optiboot du UNO/CH340 (-c arduino)
+AVRDUDE_MCU = "m328p"
+AVRDUDE_BAUDRATE = 115200     # même cadence que le protocole applicatif
 
 BY_ID_GLOB = "/dev/serial/by-id/usb-1a86*"   # repli quand udev nomme le port
 FIRMWARE_DIR_NAME = "codi6"
@@ -83,6 +89,9 @@ _firmware_version: Optional[str] = None
 # ── État mémoire (protégé par _state_lock) ──────────────────────────
 _state_lock = threading.RLock()
 _settings: Optional[dict] = None
+
+# ── Flash : un seul avrdude à la fois (verrou non bloquant) ─────────
+_flash_lock = threading.Lock()
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -840,35 +849,228 @@ def codi6_firmware_info() -> dict:
     return result
 
 
-def codi6_flash(port: Optional[str] = None, timeout: float = FLASH_TIMEOUT,
-                hex_path: Optional[str] = None) -> dict:
-    """Squelette du flash AVR via ``avrdude`` (implémentation : vague 2).
+def _flash_target_hex(hex_path: Optional[str] = None
+                      ) -> Tuple[Optional[str], Optional[str]]:
+    """Résout le ``.hex`` à flasher — **toujours** dans ``firmware/codi6/``.
 
-    Ne flashe **rien** : sans binaire compilé (ni ``avrdude``), il n'y a
-    rien de honnête à faire. La séquence prévue est : fermer le port
-    (exclusif) → ``avrdude -c arduino -p m328p -P <port> -b 115200 -U
-    flash:w:<hex>:i`` → réouvrir → ré-appliquer l'état mémoire.
+    Un chemin hors de ce dossier est refusé : on ne flashe JAMAIS un binaire
+    fourni par l'appelant (aucun téléversement de fichier utilisateur). Par
+    défaut c'est le ``.hex`` de l'image (``FIRMWARE_HEX_CANDIDATES``).
 
     Returns:
-        ``{"ok": False, "flashed": False, "implemented": False, ...}``.
+        ``(chemin, erreur)`` — exactement l'un des deux est ``None``.
+    """
+    directory = _firmware_dir().resolve()
+    if hex_path:
+        try:
+            candidate = Path(hex_path).resolve()
+        except (OSError, ValueError) as exc:
+            return None, f"chemin de binaire invalide : {exc}"
+        if candidate != directory and directory not in candidate.parents:
+            return None, ("binaire refusé : seul le .hex embarqué dans "
+                          f"{directory} peut être flashé")
+    else:
+        for name in FIRMWARE_HEX_CANDIDATES:
+            candidate = directory / name
+            if candidate.is_file():
+                break
+        else:
+            return None, ("aucun binaire compilé dans firmware/codi6/ "
+                          "(codi6.ino.hex)")
+    if not candidate.is_file():
+        return None, f"binaire introuvable : {candidate}"
+    if candidate.suffix.lower() != ".hex":
+        return None, f"binaire refusé (extension attendue .hex) : {candidate}"
+    return str(candidate), None
+
+
+def _sha256_file(path: str) -> Optional[str]:
+    """SHA-256 hexadécimal d'un fichier (``None`` si illisible)."""
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(65536), b""):
+                digest.update(chunk)
+    except OSError as exc:  # pragma: no cover - dépend du disque
+        _logger.debug("codi6 : sha256 de %s : %s", path, exc)
+        return None
+    return digest.hexdigest()
+
+
+def avrdude_command(port: str, hex_path: str,
+                    avrdude: Optional[str] = None) -> List[str]:
+    """Commande ``avrdude`` complète (liste d'arguments, jamais un shell).
+
+    ``-c arduino`` = programmeur STK500 générique piloté par le DTR : c'est
+    ce que fait l'IDE Arduino pour un UNO/CH340 à bootloader optiboot
+    (``arduino_auto``/``wiring`` ne conviennent pas ici, voir
+    ``firmware/codi6/README.md``).
+    """
+    return [
+        avrdude or "avrdude",
+        "-c", AVRDUDE_PROGRAMMER,
+        "-p", AVRDUDE_MCU,
+        "-P", str(port),
+        "-b", str(AVRDUDE_BAUDRATE),
+        "-U", f"flash:w:{hex_path}:i",
+    ]
+
+
+def _avrdude_error(returncode: Optional[int], stderr: str,
+                   stdout: str) -> str:
+    """Message d'échec lisible : dernière ligne utile de la sortie avrdude."""
+    text = "\n".join(part for part in (stderr, stdout) if part).strip()
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    detail = lines[-1] if lines else "aucune sortie"
+    if len(detail) > 240:
+        detail = detail[:237] + "..."
+    return f"avrdude a échoué (code {returncode}) : {detail}"
+
+
+def _reconnect_after_flash(port_name: str) -> dict:
+    """Rouvre le port et ré-applique l'état mémoire après un flash.
+
+    Le MCU vient de redémarrer : son état est inconnu. ``codi6_connect``
+    fait PING/PONG (avec réessais : le CH340 ré-énumère) puis une poussée
+    **forcée** de l'état mémoire — exactement ce qu'il faut après un reset
+    DTR. Jamais d'exception.
+    """
+    if not codi6_available():
+        return {"ok": False, "connected": False, "port": None,
+                "firmware": None,
+                "error": "pyserial n'est pas installé (pip install 'pyserial>=3.5')"}
+    timeout = max(READY_TIMEOUT, FLASH_RECONNECT_TIMEOUT)
+    try:
+        return codi6_connect(timeout=timeout, preferred_port=port_name)
+    except Exception as exc:  # pragma: no cover - codi6_connect ne lève pas
+        return {"ok": False, "connected": False, "port": port_name,
+                "firmware": None,
+                "error": f"réouverture impossible : {exc}"}
+
+
+def codi6_flash(port: Optional[str] = None, timeout: float = FLASH_TIMEOUT,
+                hex_path: Optional[str] = None) -> dict:
+    """Flashe le firmware **embarqué** (``firmware/codi6/*.hex``) via avrdude.
+
+    Séquence :
+
+      1. validations honnêtes — ``avrdude`` dans le PATH, ``.hex`` présent
+         dans ``firmware/codi6/`` (jamais un binaire fourni par l'appelant),
+         port série résolu (argument → port ouvert → détection) ;
+      2. **fermeture** du port détenu par le daemon (le port est exclusif et
+         avrdude a besoin du DTR pour entrer dans le bootloader) ;
+      3. ``avrdude -c arduino -p m328p -P <port> -b 115200 -U
+         flash:w:<hex>:i`` (``subprocess.run``, liste d'arguments, timeout) ;
+      4. **réouverture** du port + ré-application forcée de l'état mémoire
+         (le MCU redémarre : son état est inconnu, comme après un reset DTR).
+
+    Args:
+        port: port série à utiliser (défaut : port ouvert puis détection).
+        timeout: borne d'exécution d'avrdude (s).
+        hex_path: **interne** — doit désigner un fichier de
+            ``firmware/codi6/`` ; tout autre chemin est refusé.
+
+    Returns:
+        ``{"ok", "flashed", "implemented", "busy", "port", "hex",
+        "sha256", "avrdude", "command", "returncode", "duration_s",
+        "stdout", "stderr", "error", "reconnect", "firmware"}`` — jamais
+        d'exception.
     """
     info = codi6_firmware_info()
-    target_hex = hex_path or info.get("hex_path")
-    reasons: List[str] = ["flash non implémenté (vague 1)"]
-    if not info.get("avrdude"):
-        reasons.append("avrdude introuvable dans le PATH")
-    if not target_hex:
-        reasons.append("aucun binaire compilé dans firmware/codi6/")
-    return {
+    avrdude = info.get("avrdude")
+    target_hex, hex_error = _flash_target_hex(hex_path)
+    port_name = port or _port_name or codi6_detect().get("port")
+    result: Dict[str, Any] = {
         "ok": False,
         "flashed": False,
-        "implemented": False,
-        "port": port or _port_name or codi6_detect().get("port"),
+        "implemented": True,
+        "busy": False,
+        "port": port_name,
         "hex": target_hex,
-        "avrdude": info.get("avrdude"),
+        "sha256": None,
+        "avrdude": avrdude,
+        "command": None,
+        "returncode": None,
+        "duration_s": None,
+        "stdout": "",
+        "stderr": "",
+        "error": None,
+        "reconnect": None,
         "firmware": info,
-        "error": " ; ".join(reasons),
     }
+
+    reasons: List[str] = []
+    if not avrdude:
+        reasons.append("avrdude introuvable dans le PATH")
+    if hex_error:
+        reasons.append(str(hex_error))
+    if not port_name:
+        reasons.append("aucun port série CODI6 (détection vide)")
+    elif not isinstance(port_name, str) or not port_name.startswith("/dev/"):
+        reasons.append(f"port série invalide : {port_name!r}")
+    if reasons:
+        result["error"] = " ; ".join(reasons)
+        return result
+
+    if not _flash_lock.acquire(blocking=False):
+        result["busy"] = True
+        result["error"] = "un flash est déjà en cours"
+        return result
+    try:
+        result["sha256"] = _sha256_file(target_hex)
+        # 1) Libérer le port : avrdude l'ouvre en exclusif et joue le DTR.
+        codi6_close()
+
+        # 2) avrdude (liste d'arguments : aucun shell, aucun quoting).
+        command = avrdude_command(port_name, target_hex, avrdude)
+        result["command"] = command
+        started = time.monotonic()
+        flashed = False
+        try:
+            proc = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=max(1.0, float(timeout)),
+                check=False,
+            )
+            result["returncode"] = proc.returncode
+            result["stdout"] = (proc.stdout or "")[-4000:]
+            result["stderr"] = (proc.stderr or "")[-4000:]
+            flashed = proc.returncode == 0
+            if not flashed:
+                result["error"] = _avrdude_error(
+                    proc.returncode, proc.stderr or "", proc.stdout or "")
+        except FileNotFoundError:
+            result["error"] = f"avrdude introuvable ({avrdude})"
+        except subprocess.TimeoutExpired:
+            result["error"] = (f"avrdude n'a pas terminé en "
+                               f"{float(timeout):.0f} s (flash interrompu)")
+        except OSError as exc:
+            result["error"] = f"avrdude non exécutable : {exc}"
+        result["duration_s"] = round(time.monotonic() - started, 2)
+        result["flashed"] = flashed
+
+        # 3) Rouvrir le port et ré-appliquer l'état courant, que le flash
+        #    ait réussi (le MCU redémarre) ou non (on ne laisse pas le
+        #    boîtier sans lien).
+        reconnect = _reconnect_after_flash(port_name)
+        result["reconnect"] = reconnect
+        if not reconnect.get("ok"):
+            reconnect_error = str(reconnect.get("error") or "échec")
+            if result["error"]:
+                result["error"] += f" ; port non rouvert : {reconnect_error}"
+            elif flashed:
+                result["error"] = ("firmware flashé mais port non rouvert : "
+                                   + reconnect_error)
+            else:  # pragma: no cover - déjà couvert par le premier cas
+                result["error"] = f"port non rouvert : {reconnect_error}"
+        result["ok"] = bool(flashed and reconnect.get("ok"))
+        if result["ok"]:
+            result["error"] = None
+        return result
+    finally:
+        _flash_lock.release()
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -899,4 +1101,9 @@ __all__ = [
     "codi6_layout",
     "codi6_firmware_info",
     "codi6_flash",
+    "avrdude_command",
+    "AVRDUDE_PROGRAMMER",
+    "AVRDUDE_MCU",
+    "AVRDUDE_BAUDRATE",
+    "FLASH_TIMEOUT",
 ]

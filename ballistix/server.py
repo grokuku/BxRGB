@@ -42,6 +42,15 @@ from .codi6 import (
     codi6_firmware_info,
     codi6_flash,
 )
+from .aura import (
+    aura_status,
+    aura_detect,
+    aura_get_settings,
+    aura_update_settings,
+    aura_apply_state,
+    aura_identify,
+    aura_zones,
+)
 from .kraken import (
     kraken_available, kraken_detect, kraken_status,
     kraken_initialize, kraken_set_lcd_mode, kraken_set_lcd_image,
@@ -120,7 +129,7 @@ def _reference_payload(config: dict) -> dict:
     lighting = normalize_lighting(lighting)
 
     kraken_cfg = config.get("kraken") or {}
-    from .config import normalize_codi6
+    from .config import normalize_codi6, normalize_aura
     return {
         "colors": {
             str(key): [list(c) for c in value]
@@ -146,6 +155,10 @@ def _reference_payload(config: dict) -> dict:
         # complète (6 canaux, longueurs, effets). Aucun readback fiable
         # côté MCU — c'est donc la seule connaissance de l'état de repos.
         "codi6": normalize_codi6(config.get("codi6")),
+        # Contrôleur ASUS Aura de la carte mère : même modèle — la section
+        # ``aura`` (mode global, couleur, zones, topologie lue) est la seule
+        # connaissance de l'état de repos, le contrôleur ne renvoie rien.
+        "aura": normalize_aura(config.get("aura")),
     }
 
 
@@ -223,6 +236,61 @@ def _start_codi6_resume() -> None:
         return
     threading.Thread(target=_codi6_resume_worker, daemon=True,
                      name="codi6-resume").start()
+
+
+def _aura_resume_worker() -> None:
+    """Thread de reprise Aura : sonde EC B0 + ré-application de la référence.
+
+    Une coupure d'alimentation peut faire revenir le « rainbow » d'usine :
+    ré-appliquer la référence coûte une à trois trames (aucune boucle). La
+    sonde (lecture de ``/sys/class/hidraw`` + ``EC B0``) est bloquante par
+    nature : elle tourne donc HORS de la boucle asyncio et du lifespan.
+    """
+    try:
+        detect = aura_detect(force=True)
+    except Exception as e:  # pragma: no cover - aura_detect ne lève pas
+        print(f"⚠ Sonde Aura impossible : {e}")
+        return
+    if not detect.get("detected"):
+        print(f"ℹ Aura non détecté : {detect.get('error')}")
+        return
+    print(f"▶ Aura sur {detect.get('elected')} "
+          f"(firmware {detect.get('firmware') or 'inconnu'})")
+    try:
+        result = aura_apply_state(aura_get_settings(), force=True)
+    except Exception as e:  # pragma: no cover - jamais attendu
+        print(f"⚠ Reprise Aura impossible : {e}")
+        return
+    if result.get("ok") and not result.get("async"):
+        print(f"▶ État Aura ré-appliqué ({result.get('written', 0)} trame(s))")
+    elif result.get("errors"):
+        print(f"ℹ État Aura non appliqué : {result['errors'][0]}")
+
+
+def _start_aura_resume() -> None:
+    """Reprise Aura au démarrage — JAMAIS bloquante.
+
+    Deux temps : alignement de l'état MÉMOIRE sur la référence (aucun I/O,
+    immédiat : ``GET /api/aura/settings`` est juste dès l'ouverture), puis
+    sonde + ré-application dans un thread daemon — un contrôleur absent ne
+    retarde jamais ``/api/status`` (contrainte CI des 15 s).
+    """
+    try:
+        from .config import load as load_config
+        section = load_config().get("aura")
+    except Exception as e:
+        print(f"⚠ Section Aura illisible : {e}")
+        return
+    if not isinstance(section, dict):
+        section = {}
+    try:
+        aura_update_settings(section=section, push=False)
+    except Exception as e:
+        print(f"⚠ État Aura non aligné : {e}")
+    if not section.get("enabled", True):
+        return
+    threading.Thread(target=_aura_resume_worker, daemon=True,
+                     name="aura-resume").start()
 
 # ── Gestionnaire WebSocket ────────────────────────────────────
 
@@ -705,12 +773,25 @@ class SMBusManager:
         # envoyée et l'échec est ignoré).
         config["codi6"] = codi6_get_settings()
 
+        # Aura (carte mère) : l'état « courant » vit en mémoire
+        # (ballistix/aura.py) et fige ici — topologie lue sur EC B0
+        # comprise. Le commit NVRAM (EC 3F) est une option EXPLICITE : par
+        # défaut on ne touche pas la flash du contrôleur.
+        aura_settings = aura_get_settings()
+        config["aura"] = aura_settings
+
         save_config(config)
         kraken_commit_file_changes()
         try:
             codi6_save_eeprom()
         except Exception as e:  # pragma: no cover - _send ne lève jamais
             print(f"⚠ EEPROM CODI6 non sauvegardée : {e}")
+        if aura_settings.get("commit_nvram"):
+            try:
+                aura_apply_state(aura_settings, commit=True,
+                                 non_blocking=True)
+            except Exception as e:  # pragma: no cover - jamais attendu
+                print(f"⚠ Commit NVRAM Aura non envoyé : {e}")
         return _reference_payload(config)
 
     def restore_reference(self) -> dict:
@@ -795,6 +876,14 @@ class SMBusManager:
             codi6_apply_state(ref.get("codi6") or {}, non_blocking=True)
         except Exception as e:  # pragma: no cover - jamais attendu
             print(f"⚠ Restauration CODI6 partielle : {e}")
+
+        # 8. Aura (carte mère) : une à trois trames, en tâche de fond. Le
+        #    contrôleur ne renvoie rien : l'état mémoire (aligné ci-dessus
+        #    par aura_apply_state) est notre seule connaissance.
+        try:
+            aura_apply_state(ref.get("aura") or {}, non_blocking=True)
+        except Exception as e:  # pragma: no cover - jamais attendu
+            print(f"⚠ Restauration Aura partielle : {e}")
 
         return ref
 
@@ -1167,6 +1256,11 @@ async def lifespan(app: FastAPI):
     # pas retarder le démarrage du serveur — contrainte CI : /api/status
     # doit répondre en ≤ 15 s SANS aucun matériel.
     _start_codi6_resume()
+
+    # Reprise Aura (carte mère) : même règle — l'état mémoire est aligné
+    # tout de suite, la sonde EC B0 et la ré-application des 1-3 trames
+    # vivent dans un thread daemon.
+    _start_aura_resume()
 
     yield
     # Cleanup à l'arrêt : stoppe la boucle d'affichage Kraken (thread daemon
@@ -1955,6 +2049,100 @@ async def codi6_channels_endpoint(body: dict = {}):
     return {"status": "ok", **result}
 
 
+# ═══════════════════════════════════════════════════════════════
+# Routes Aura (contrôleur ASUS Aura de la carte mère — HID 0b05:18f3)
+# ═══════════════════════════════════════════════════════════════
+
+@app.get("/api/aura/status")
+async def aura_status_endpoint():
+    """Statut Aura : détection + sonde ``EC B0``, dans un THREAD.
+
+    Jamais bloquant pour la boucle asyncio (la sonde ouvre des nœuds
+    ``/dev/hidrawN`` et attend une réponse jusqu'à 400 ms par candidat).
+    Sans matériel, la réponse arrive en quelques millisecondes.
+
+    ``detected`` vrai = un nœud a répondu ``EC 30``. ``topology`` n'est
+    JAMAIS inventée : elle vaut ``null`` tant que la carte ne l'a pas dite.
+    """
+    return await asyncio.to_thread(aura_status, True)
+
+
+@app.get("/api/aura/settings")
+async def aura_settings_endpoint():
+    """État mémoire Aura (mode global, couleur, zones, topologie lue).
+
+    Aucun I/O : c'est l'état « courant », aligné sur la référence au
+    démarrage et à chaque POST.
+    """
+    return aura_get_settings()
+
+
+@app.post("/api/aura/apply")
+async def aura_apply_endpoint(body: dict = {}):
+    """Applique en TEMPS RÉEL un patch de réglages (aucun fichier écrit).
+
+    Body (toutes les clés sont optionnelles) :
+        {"mode": "static", "color": [255, 0, 0], "speed": 50,
+         "zones": [{"id": 0, "on": true, "color": [0, 128, 255]}]}
+
+    Le mode est GLOBAL : en mode dynamique (breathing/cycle/rainbow) la
+    carte applique l'effet à TOUS ses canaux — seul ``static`` est ciblable
+    canal par canal. Une à trois trames sont écrites (``EC 35`` mode,
+    ``EC 36`` couleur). Le contrôleur n'acquittant rien, ``acknowledged``
+    vaut toujours ``false`` : ``ok`` veut dire « trames écrites sans erreur ».
+    La persistance reste POST /api/save.
+    """
+    body = body if isinstance(body, dict) else {}
+    zones = body.get("zones")
+    section = {key: body[key] for key in
+               ("mode", "color", "speed", "brightness", "commit_nvram",
+                "enabled", "board", "firmware", "topology")
+               if key in body}
+    if isinstance(body.get("device"), dict):
+        section["device"] = body["device"]
+    result = await asyncio.to_thread(
+        aura_update_settings,
+        section if section else None,
+        zones if isinstance(zones, list) else None,
+        True,
+    )
+    return {"status": "ok", **result}
+
+
+@app.post("/api/aura/identify")
+async def aura_identify_endpoint(body: dict = {}):
+    """Test d'identification : UNE zone en rouge 8 s puis retour à la référence.
+
+    Body : ``{"zone_id": 0}`` (canal du contrôleur — ``GET /api/aura/status``
+    expose les zones avec leur adresse ``Aura 0b05:18f3 · canal N``).
+
+    La réponse n'attend pas les 8 s : la restauration de la référence
+    persistée est planifiée dans un minuteur daemon. HTTP 400 si la zone
+    n'existe pas côté contrôleur.
+    """
+    body = body if isinstance(body, dict) else {}
+    zone_id = body.get("zone_id", body.get("zone", body.get("id")))
+    if zone_id is None:
+        raise HTTPException(400, "Champ 'zone_id' requis")
+    result = await asyncio.to_thread(aura_identify, zone_id)
+    if not result.get("ok") and result.get("zone_id") is None:
+        raise HTTPException(400, result.get("error") or "zone_id invalide")
+    if not result.get("ok") and "inconnue" in str(result.get("error")):
+        raise HTTPException(400, result.get("error"))
+    return result
+
+
+@app.get("/api/aura/zones")
+async def aura_zones_endpoint():
+    """Zones effectives du contrôleur, avec leur adresse matérielle.
+
+    Lecture seule, aucun I/O : chaque zone porte son canal d'effet
+    (``Aura 0b05:18f3 · canal N``) et, pour le canal 0, le rappel que les
+    headers RGB 12 V y sont inclus.
+    """
+    return {"zones": aura_zones(aura_get_settings())}
+
+
 @app.get("/api/codi6/firmware/info")
 async def codi6_firmware_info_endpoint():
     """Métadonnées du firmware (version, sha256, RAM/flash, avrdude présent)."""
@@ -1963,22 +2151,53 @@ async def codi6_firmware_info_endpoint():
 
 @app.post("/api/codi6/firmware/flash")
 async def codi6_firmware_flash_endpoint(body: dict = None):
-    """Flash du firmware depuis l'UI — squelette (répond 501 en vague 1).
+    """Flash du firmware CODI6 **embarqué** (``firmware/codi6/*.hex``).
 
-    Le jour où il est implémenté : fermeture du port (exclusif), ``avrdude``,
-    réouverture puis ré-application de l'état mémoire.
+    Non bloquant pour la boucle asyncio (``asyncio.to_thread``) : un flash
+    dure ~10-25 s. Le port série du daemon est libéré, ``avrdude`` écrit le
+    flash, puis le port est rouvert et l'état mémoire ré-appliqué (le MCU
+    redémarre).
+
+    Body : ``{"port": "/dev/ttyUSB0"}`` (optionnel — défaut : port ouvert
+    ou détection). Aucun binaire n'est accepté : un champ ``hex``/``file``
+    est ignoré, seul le ``.hex`` de l'image peut être flashé.
+
+    Réponse : ``{"ok", "flashed", "message", "error", "duration_s",
+    "port", "firmware", ...}`` — HTTP 409 si un flash est déjà en cours.
     """
-    body = body or {}
+    body = body if isinstance(body, dict) else {}
     port = body.get("port") if isinstance(body.get("port"), str) else None
+    started = time.monotonic()
     result = await asyncio.to_thread(codi6_flash, port)
-    if not result.get("ok"):
-        raise HTTPException(501, detail={
+    duration = round(time.monotonic() - started, 2)
+    if result.get("busy"):
+        raise HTTPException(409, detail={
             "message": result.get("error"),
-            "implemented": bool(result.get("implemented")),
-            "avrdude": result.get("avrdude"),
-            "firmware": result.get("firmware"),
+            "busy": True,
         })
-    return result
+    info = result.get("firmware") or {}
+    if result.get("ok"):
+        version = info.get("version") or "?"
+        size = info.get("flash_bytes")
+        message = f"Firmware {version} installé"
+        if size:
+            message += f" ({size} octets)"
+        message += f" en {result.get('duration_s', duration)} s"
+    elif result.get("flashed"):
+        message = ("Firmware installé, mais le boîtier n'a pas répondu "
+                   "après le flash")
+    else:
+        message = "Flash impossible : " + str(result.get("error")
+                                               or "échec avrdude")
+    payload = dict(result)
+    payload.update({
+        "ok": bool(result.get("ok")),
+        "message": message,
+        "error": result.get("error"),
+        "duration_s": result.get("duration_s") if result.get("duration_s")
+        is not None else duration,
+    })
+    return payload
 
 
 # ═══════════════════════════════════════════════════════════════

@@ -143,6 +143,40 @@ DEFAULT_CONFIG: Dict[str, Any] = {
                         "brightness": 60, "direction": "fwd"}},
         ],
     },
+    # ── Contrôleur ASUS Aura de la carte mère (HID 0b05:18f3) ────
+    # Le contrôleur ne renvoie AUCUN état courant : cette section est la
+    # RÉFÉRENCE persistée (l'état « courant » vit en mémoire dans
+    # ballistix/aura.py). ``mode`` est GLOBAL : en mode dynamique
+    # (breathing/cycle/rainbow) il s'applique à TOUS les canaux ; seul
+    # ``static`` est ciblable canal par canal.
+    #
+    # LIMITE STRUCTURANTE : en mode effet, les LED soudées de la carte et
+    # les headers RGB 12 V sont UN SEUL canal (canal 0). Les zones ci-dessous
+    # reflètent cette réalité : ``kind: board`` (id 0) couvre les deux.
+    #
+    # ``topology`` n'est JAMAIS promise : elle vaut None tant que le
+    # contrôleur ne l'a pas dite (sonde EC B0 → réponse EC 30), puis elle
+    # est figée par « Enregistrer ».
+    "aura": {
+        "enabled": True,
+        "device": {"vid": "0b05", "pid": "18f3", "hidraw": None},
+        "board": "ASUS TUF Gaming X570-PLUS",
+        "firmware": None,               # lu au runtime (EC 82)
+        "mode": "static",               # off|static|breathing|cycle|rainbow (GLOBAL)
+        "color": [255, 0, 0],
+        "speed": 50,
+        "brightness": 100,
+        "zones": [
+            {"id": 0, "key": "mb-board", "kind": "board",
+             "label": "LED soudées (+ headers RGB 12V)",
+             "on": True, "color": [255, 0, 0]},
+            {"id": 1, "key": "mb-argb1", "kind": "argb",
+             "label": "Header ARGB Gen2",
+             "on": False, "color": [0, 0, 0], "leds": 0},
+        ],
+        "topology": None,               # {"argb_channels", "onboard_leds", ...}
+        "commit_nvram": False,           # EC 3F : option EXPLICITE seulement
+    },
     "ui": {
         "orientation": "vertical",
         "theme": "dark",
@@ -159,6 +193,17 @@ CODI6_DIRECTIONS = ("fwd", "rev")
 CODI6_FPS_RANGE = (1, 60)
 CODI6_BAUDRATE_DEFAULT = 115200
 CODI6_LABEL_MAX = 48
+
+# ── Constantes Aura (miroir du contrôleur, ballistix/aura.py) ───────
+AURA_MODES = ("off", "static", "breathing", "cycle", "rainbow")
+AURA_MAX_ARGB_CHANNELS = 8          # au-delà : réponse EC 30 malformée
+AURA_MAX_ZONES = 1 + AURA_MAX_ARGB_CHANNELS
+AURA_MAX_LEDS_PER_CHANNEL = 500      # borne du driver de référence
+AURA_LABEL_MAX = 48
+AURA_BOARD_MAX = 64
+AURA_FIRMWARE_MAX = 32
+AURA_VID_DEFAULT = "0b05"
+AURA_PID_DEFAULT = "18f3"
 
 
 
@@ -228,6 +273,11 @@ def load() -> dict:
     # Valider/borner la section CODI6 : exactement 6 canaux (ids 1..6),
     # longueurs bornées, ``wired: false`` ⇒ ``leds = 0``.
     merged["codi6"] = normalize_codi6(merged.get("codi6"))
+
+    # Valider/borner la section Aura (carte mère) : modes/couleurs/réglages
+    # bornés, zones cohérentes (id 0 = carte, ids 1.. = headers ARGB),
+    # topologie conservée telle quelle (None = jamais sondée).
+    merged["aura"] = normalize_aura(merged.get("aura"))
 
     # Fuseau horaire de l'horloge LCD : clé absente, vide, "local" ou de type
     # invalide → None = heure locale du processus (comportement historique).
@@ -522,6 +572,170 @@ def normalize_codi6(section: Any) -> dict:
         "device": device,
         "channels": channels,
     }
+
+
+def normalize_aura_topology(section: Any) -> Optional[dict]:
+    """Valide la topologie Aura LUE sur le contrôleur (jamais inventée).
+
+    Champs : ``argb_channels`` (canaux ARGB 0..8), ``onboard_leds`` (LED
+    **soudées** de la carte), ``rgb12v_headers`` (headers RGB 12 V),
+    ``mainboard_leds`` (total brut du canal carte, headers compris).
+
+    Règles (miroir de ballistix/aura.py:aura_decode_config) :
+      * dict absent/vide → ``None`` (« topologie non sondée ») ;
+      * ``argb_channels`` > 8 → réponse malformée → ``None`` ;
+      * ``rgb12v_headers`` > ``mainboard_leds`` → headers ignorés (0) ;
+      * ``onboard_leds`` = ``mainboard_leds`` − ``rgb12v_headers``.
+    """
+    if not isinstance(section, dict) or not section:
+        return None
+    raw_argb = section.get("argb_channels")
+    if raw_argb is None or isinstance(raw_argb, bool):
+        return None
+    try:
+        argb = int(raw_argb)
+    except (TypeError, ValueError):
+        return None
+    if not 0 <= argb <= AURA_MAX_ARGB_CHANNELS:
+        return None          # > 8 canaux = réponse EC 30 malformée
+    if "mainboard_leds" in section and section.get("mainboard_leds") is not None:
+        mainboard = _clamp_int(section.get("mainboard_leds"), 0, 1024, 0)
+    else:
+        mainboard = _clamp_int(section.get("onboard_leds"), 0, 1024, 0) \
+            + _clamp_int(section.get("rgb12v_headers"), 0, 1024, 0)
+    headers = _clamp_int(section.get("rgb12v_headers"), 0, 1024, 0)
+    if headers > mainboard:
+        headers = 0
+    return {
+        "argb_channels": argb,
+        "onboard_leds": max(0, mainboard - headers),
+        "rgb12v_headers": headers,
+        "mainboard_leds": mainboard,
+    }
+
+
+def normalize_aura(section: Any) -> dict:
+    """Valide/borne la section ``aura`` (contrôleur ASUS Aura carte mère).
+
+    Garantit les clés et types du schéma : ``enabled``, ``device``
+    (``vid``/``pid`` hexadécimaux, ``hidraw`` = surcharge manuelle d'un
+    ``/dev/hidrawN``), ``board``, ``firmware``, ``mode`` (GLOBAL ∈
+    off|static|breathing|cycle|rainbow), ``color``, ``speed``/``brightness``
+    (0..100), ``zones`` (id 0 = carte, ids 1.. = headers ARGB, ``on``,
+    ``color``, ``leds``), ``topology`` (``None`` tant que non sondée) et
+    ``commit_nvram`` (``False`` par défaut : la flash du contrôleur n'est
+    écrite que sur demande explicite).
+    """
+    defaults = DEFAULT_CONFIG["aura"]
+    src = section if isinstance(section, dict) else {}
+
+    # ── device ────────────────────────────────────────────────────
+    dev_src = src.get("device") if isinstance(src.get("device"), dict) else {}
+
+    hidraw = dev_src.get("hidraw")
+    if not isinstance(hidraw, str) or not hidraw.startswith("/dev/"):
+        hidraw = None
+    device = {
+        # Seul le couple 0b05:18f3 est piloté par ballistix/aura.py : les
+        # valeurs sont donc FIXES (aucune découverte sauvage d'un autre
+        # contrôleur si le fichier de config contient autre chose).
+        "vid": AURA_VID_DEFAULT,
+        "pid": AURA_PID_DEFAULT,
+        "hidraw": hidraw,
+    }
+
+    # ── scalaires ─────────────────────────────────────────────────
+    board = src.get("board", defaults["board"])
+    if not isinstance(board, str) or not board.strip():
+        board = defaults["board"]
+    board = board.strip()[:AURA_BOARD_MAX]
+
+    firmware = src.get("firmware", None)
+    if not isinstance(firmware, str) or not firmware.strip():
+        firmware = None
+    else:
+        firmware = firmware.strip()[:AURA_FIRMWARE_MAX]
+
+    mode = src.get("mode", defaults["mode"])
+    if not isinstance(mode, str) or mode not in AURA_MODES:
+        mode = "static"
+
+    topology = normalize_aura_topology(src.get("topology", None))
+
+    # ── zones ─────────────────────────────────────────────────────
+    default_zones = {zone["id"]: zone for zone in defaults["zones"]}
+    incoming: Dict[int, dict] = {}
+    raw_zones = src.get("zones")
+    if isinstance(raw_zones, list):
+        for index, entry in enumerate(raw_zones):
+            if not isinstance(entry, dict):
+                continue
+            try:
+                zone_id = int(entry.get("id", index))
+            except (TypeError, ValueError):
+                continue
+            if 0 <= zone_id < AURA_MAX_ZONES and zone_id not in incoming:
+                incoming[zone_id] = entry
+
+    highest = max([1] + list(incoming.keys()))
+    if topology:
+        highest = max(highest,
+                      min(topology["argb_channels"], AURA_MAX_ZONES - 1))
+    zones: List[dict] = []
+    for zone_id in range(0, highest + 1):
+        fallback = default_zones.get(zone_id)
+        if fallback is None:
+            fallback = {
+                "id": zone_id, "key": f"mb-argb{zone_id}", "kind": "argb",
+                "label": f"Header ARGB {zone_id}", "on": False,
+                "color": [0, 0, 0], "leds": 0,
+            }
+        entry = incoming.get(zone_id, {})
+        kind = "board" if zone_id == 0 else "argb"
+        key = entry.get("key", fallback.get("key"))
+        if not isinstance(key, str) or not key.strip():
+            key = fallback["key"]
+        key = key.strip()[:AURA_LABEL_MAX]
+        label = entry.get("label", fallback.get("label"))
+        if not isinstance(label, str) or not label.strip():
+            label = fallback["label"]
+        label = label.strip()[:AURA_LABEL_MAX]
+        zone = {
+            "id": zone_id,
+            "key": key,
+            "kind": kind,
+            "label": label,
+            "on": bool(entry.get("on", fallback.get("on", False))),
+            "color": sanitize_color(entry.get("color", fallback.get("color"))),
+        }
+        if kind == "argb":
+            zone["leds"] = _clamp_int(entry.get("leds", fallback.get("leds", 0)),
+                                      0, AURA_MAX_LEDS_PER_CHANNEL, 0)
+        zones.append(zone)
+
+    return {
+        "enabled": bool(src.get("enabled", defaults["enabled"])),
+        "device": device,
+        "board": board,
+        "firmware": firmware,
+        "mode": mode,
+        "color": sanitize_color(src.get("color", defaults["color"])),
+        "speed": _clamp_int(src.get("speed", defaults["speed"]), 0, 100,
+                             defaults["speed"]),
+        "brightness": _clamp_int(src.get("brightness", defaults["brightness"]),
+                                 0, 100, defaults["brightness"]),
+        "zones": zones,
+        "topology": topology,
+        "commit_nvram": bool(src.get("commit_nvram", False)),
+    }
+
+
+def save_aura(settings: dict) -> dict:
+    """Sauvegarde la section ``aura`` (normalisée) dans config.json."""
+    config = load()
+    config["aura"] = normalize_aura(settings)
+    save(config)
+    return config["aura"]
 
 
 def _migrate_config(config: dict) -> None:

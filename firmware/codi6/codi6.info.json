@@ -14,7 +14,7 @@
     "flash_limit": 32768,
     "flash_budget_pct": 89
   },
-  "source_sha256": "55046fcec442142a8059034ac255cb7339977d4623606636fe0ed8631f6bf5fc",
+  "source_sha256": "4e83ea34f51db32ae19636a467777ca53569818b276d9b994f69c907ff435308",
   "source": "firmware/codi6/codi6.ino",
   "board": "arduino:avr:uno",
   "mcu": "ATmega328P",

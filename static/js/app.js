@@ -1748,6 +1748,1326 @@ function escapeHtml(str) {
 }
 
 /* ═══════════════════════════════════════════════════════════
+   CODI6 — contrôleur ARGB Gelid (Arduino UNO CH340)
+   ────────────────────────────────────────────────────────────
+   Modèle « temps réel + Save/Cancel » : chaque réglage part en
+   POST /api/codi6/apply (débouncé 400 ms) ; la persistance reste
+   POST /api/save. Le boîtier ne renvoie AUCUN état : l'état
+   « courant » est ce que le serveur mémoire (GET /api/codi6/settings)
+   et la RÉFÉRENCE est la section `codi6` de GET /api/saved.
+   ═══════════════════════════════════════════════════════════ */
+
+/** Effets du firmware — miroir de ballistix/config.py:CODI6_EFFECT_MODES. */
+const CODI6_EFFECTS = [
+  { id: 'off', label: 'Éteint' },
+  { id: 'static', label: 'Fixe' },
+  { id: 'rainbow', label: 'Arc-en-ciel' },
+  { id: 'breathe', label: 'Respiration' },
+  { id: 'chase', label: 'Chenillard' },
+  { id: 'fire', label: 'Feu' },
+];
+const CODI6_CHANNELS = 6;
+const CODI6_LEDS_MAX_DEFAULT = 90;
+const CODI6_QUOTA_DEFAULT = 192;
+const CODI6_LEDS_DEFAULT = 18;
+/** Broches libres des connecteurs 5 et 6 côté boîtier (state.h : D10 / D11). */
+const CODI6_FREE_PINS = { 5: 10, 6: 11 };
+
+/** Section courante (miroir de GET /api/codi6/settings). */
+let codi6Settings = null;
+/** Dernier statut (GET /api/codi6/status). */
+let codi6Status = null;
+/** Métadonnées du firmware embarqué (GET /api/codi6/firmware/info). */
+let codi6Firmware = null;
+/** Compte-rendu de la dernière poussée série ({ok, errors}). */
+let codi6LastPush = null;
+let codi6ApplyTimer = null;
+let codi6FlashBusy = false;
+let codi6FlashTimer = null;
+
+function codi6EffectLabel(mode) {
+  const found = CODI6_EFFECTS.find((e) => e.id === mode);
+  return found ? found.label : String(mode || 'off');
+}
+
+function codi6ClampInt(value, lo, hi, fallback) {
+  const n = parseInt(value, 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(lo, Math.min(hi, n));
+}
+
+/** Triplet [r,g,b] borné 0..255 (repli si la forme est invalide). */
+function codi6Triplet(value, fallback) {
+  if (!Array.isArray(value)) return fallback.slice();
+  return [0, 1, 2].map((i) => codi6ClampInt(value[i], 0, 255, fallback[i]));
+}
+
+function codi6RgbToHex(rgb) {
+  const arr = codi6Triplet(rgb, [0, 0, 0]);
+  return '#' + arr.map((v) => v.toString(16).padStart(2, '0')).join('');
+}
+
+function codi6HexToRgb(hex) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || '').trim());
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+/** Message d'erreur lisible d'un échec de requête (corps JSON ou texte). */
+function codi6ErrorMessage(err) {
+  const detail = err && err.data ? err.data.detail : null;
+  if (detail && typeof detail === 'object') {
+    return String(detail.message || detail.error || JSON.stringify(detail));
+  }
+  if (typeof detail === 'string' && detail) return detail;
+  return String((err && err.message) || err || 'erreur inconnue');
+}
+
+/**
+ * Normalise une section `codi6` pour un diff stable (mêmes règles que
+ * ballistix/config.py:normalize_codi6 — 6 canaux, bornes, `wired: false`
+ * ⇒ 0 LED, quota total partagé alloué canal par canal).
+ * @param {Object} section
+ * @returns {{device: {fps: number}, channels: Array<Object>}}
+ */
+function normalizeCodi6Section(section) {
+  const src = (section && typeof section === 'object') ? section : {};
+  const device = (src.device && typeof src.device === 'object') ? src.device : {};
+  const maxLeds = codi6ClampInt(device.max_leds_per_channel, 1,
+    CODI6_LEDS_MAX_DEFAULT, CODI6_LEDS_MAX_DEFAULT);
+  const quota = codi6ClampInt(device.max_total_leds, 1, CODI6_QUOTA_DEFAULT,
+    CODI6_QUOTA_DEFAULT);
+  const byId = {};
+  (Array.isArray(src.channels) ? src.channels : []).forEach((ch, index) => {
+    if (!ch || typeof ch !== 'object') return;
+    const id = codi6ClampInt(ch.id, 1, CODI6_CHANNELS, index + 1);
+    if (!byId[id]) byId[id] = ch;
+  });
+  const channels = [];
+  for (let id = 1; id <= CODI6_CHANNELS; id++) {
+    const ch = byId[id] || {};
+    const eff = (ch.effect && typeof ch.effect === 'object') ? ch.effect : {};
+    const wired = ch.wired === undefined ? false : !!ch.wired;
+    channels.push({
+      id,
+      wired,
+      leds: wired ? codi6ClampInt(ch.leds, 0, maxLeds, 0) : 0,
+      effect: {
+        mode: CODI6_EFFECTS.some((e) => e.id === eff.mode) ? eff.mode : 'off',
+        color: codi6Triplet(eff.color, [255, 80, 0]),
+        color2: codi6Triplet(eff.color2, [255, 0, 0]),
+        speed: codi6ClampInt(eff.speed, 0, 100, 50),
+        brightness: codi6ClampInt(eff.brightness, 0, 100, 60),
+        direction: eff.direction === 'rev' ? 'rev' : 'fwd',
+      },
+    });
+  }
+  // Quota PARTAGÉ : allocation séquentielle (miroir de config.apply_led_quota).
+  let remaining = quota;
+  channels.forEach((ch) => {
+    const granted = Math.max(0, Math.min(ch.leds, remaining));
+    ch.leds = granted;
+    remaining -= granted;
+  });
+  return { device: { fps: codi6ClampInt(device.fps, 1, 60, 25) }, channels };
+}
+
+function codi6ChannelById(id) {
+  if (!codi6Settings || !Array.isArray(codi6Settings.channels)) return null;
+  return codi6Settings.channels.find((ch) => Number(ch.id) === Number(id)) || null;
+}
+
+/* ── Rendu de l'onglet ─────────────────────────────────────── */
+
+function codi6ChannelHTML(ch) {
+  const id = Number(ch.id);
+  const eff = ch.effect || {};
+  const pref = `codi6-ch-${id}`;
+  const ledsMax = codi6ClampInt((codi6Settings.device || {}).max_leds_per_channel,
+    1, CODI6_LEDS_MAX_DEFAULT, CODI6_LEDS_MAX_DEFAULT);
+  const off = ch.wired ? '' : ' disabled';
+  const options = CODI6_EFFECTS.map((e) =>
+    `<option value="${e.id}"${e.id === eff.mode ? ' selected' : ''}>${escapeHtml(e.label)}</option>`).join('');
+  const pin = ch.wired && ch.pin ? `D${ch.pin}` : 'libre';
+  return `
+    <div class="codi6-ch${ch.wired ? '' : ' idle'}" data-channel="${id}">
+      <div class="codi6-ch-head">
+        <span class="codi6-ch-title">${id} · ${escapeHtml(ch.label || ('Connecteur ' + id))}</span>
+        <span class="codi6-ch-pin">${escapeHtml(pin)}</span>
+        <button type="button" class="codi6-ch-action" data-ch="${id}" data-action="wired"
+                title="${ch.wired ? 'Déclarer ce connecteur non câblé (0 LED)' : 'Déclarer ce connecteur câblé'}">
+          ${ch.wired ? 'Désactiver' : 'Activer'}
+        </button>
+      </div>
+      <div class="codi6-ch-row">
+        <div class="codi6-field" style="max-width:112px;">
+          <span>Nombre de LED</span>
+          <input class="codi6-input" id="${pref}-leds" type="number" min="0"
+                 max="${ledsMax}" step="1" value="${codi6ClampInt(ch.leds, 0, ledsMax, 0)}"
+                 data-ch="${id}" data-field="leds"${off}
+                 aria-label="Nombre de LED du connecteur ${id}">
+        </div>
+        <div class="codi6-field">
+          <span>Effet</span>
+          <select class="codi6-select" id="${pref}-mode" data-ch="${id}"
+                  data-field="mode"${off} aria-label="Effet du connecteur ${id}">${options}</select>
+        </div>
+      </div>
+      <div class="codi6-ch-row">
+        <div class="codi6-field">
+          <span>Couleur</span>
+          <div class="codi6-color-row">
+            <input type="color" class="codi6-color" id="${pref}-color"
+                   value="${codi6RgbToHex(eff.color)}" data-ch="${id}" data-field="color"${off}
+                   aria-label="Couleur du connecteur ${id}">
+            <span class="codi6-hex" id="${pref}-color-hex">${codi6RgbToHex(eff.color)}</span>
+          </div>
+        </div>
+        <div class="codi6-field">
+          <span>Couleur 2 (chenillard / feu)</span>
+          <div class="codi6-color-row">
+            <input type="color" class="codi6-color" id="${pref}-color2"
+                   value="${codi6RgbToHex(eff.color2)}" data-ch="${id}" data-field="color2"${off}
+                   aria-label="Couleur secondaire du connecteur ${id}">
+            <span class="codi6-hex" id="${pref}-color2-hex">${codi6RgbToHex(eff.color2)}</span>
+          </div>
+        </div>
+      </div>
+      <div class="slider-row">
+        <label><span>Vitesse</span><b id="${pref}-speed-val">${codi6ClampInt(eff.speed, 0, 100, 50)}</b></label>
+        <input type="range" id="${pref}-speed" min="0" max="100" step="1"
+               value="${codi6ClampInt(eff.speed, 0, 100, 50)}"
+               data-ch="${id}" data-field="speed"${off}
+               aria-label="Vitesse de l'effet du connecteur ${id}">
+      </div>
+      <div class="slider-row">
+        <label><span>Luminosité</span><b id="${pref}-bright-val">${codi6ClampInt(eff.brightness, 0, 100, 60)}</b></label>
+        <input type="range" id="${pref}-bright" min="0" max="100" step="1"
+               value="${codi6ClampInt(eff.brightness, 0, 100, 60)}"
+               data-ch="${id}" data-field="brightness"${off}
+               aria-label="Luminosité du connecteur ${id}">
+      </div>
+      <div class="codi6-ch-row">
+        <div class="codi6-field" style="max-width:150px;">
+          <span>Sens (chenillard)</span>
+          <select class="codi6-select" id="${pref}-dir" data-ch="${id}"
+                  data-field="direction"${off} aria-label="Sens du chenillard, connecteur ${id}">
+            <option value="fwd"${eff.direction === 'rev' ? '' : ' selected'}>Aller</option>
+            <option value="rev"${eff.direction === 'rev' ? ' selected' : ''}>Retour</option>
+          </select>
+        </div>
+      </div>
+    </div>`;
+}
+
+/** Construit la liste des 6 connecteurs (DOM reconstruit). */
+function codi6RenderChannels() {
+  const container = document.getElementById('codi6-channels');
+  const hint = document.getElementById('codi6-channels-hint');
+  if (!container) return;
+  if (!codi6Settings || !Array.isArray(codi6Settings.channels)) {
+    container.innerHTML = '';
+    if (hint) hint.classList.remove('hidden');
+    return;
+  }
+  if (hint) hint.classList.add('hidden');
+  const active = document.activeElement;
+  const focusId = active && active.id ? active.id : null;
+  container.innerHTML = codi6Settings.channels.map(codi6ChannelHTML).join('');
+  if (focusId) {
+    const again = document.getElementById(focusId);
+    if (again && typeof again.focus === 'function') again.focus();
+  }
+  codi6UpdateDisplays();
+}
+
+/** Met à jour les affichages chiffrés (quota, lecture des curseurs, aperçu). */
+function codi6UpdateDisplays() {
+  if (!codi6Settings) return;
+  const device = codi6Settings.device || {};
+  const quota = codi6ClampInt(device.max_total_leds, 1, CODI6_QUOTA_DEFAULT,
+    CODI6_QUOTA_DEFAULT);
+  const total = codi6Settings.channels.reduce((sum, ch) =>
+    sum + (ch.wired ? codi6ClampInt(ch.leds, 0, 999, 0) : 0), 0);
+  const pct = Math.min(100, Math.round((total / quota) * 100));
+  const badge = document.getElementById('codi6-quota-badge');
+  if (badge) badge.textContent = `${total} / ${quota} LED`;
+  const text = document.getElementById('codi6-quota-text');
+  if (text) {
+    text.innerHTML = `<b>${total}</b> / ${quota} LED utilisées`
+      + (total > quota ? ' — ⚠ quota dépassé : les derniers connecteurs sont tronqués' : '');
+  }
+  const fill = document.getElementById('codi6-quota-fill');
+  if (fill) {
+    fill.style.width = pct + '%';
+    fill.classList.toggle('full', total >= quota);
+  }
+  const fps = codi6ClampInt(device.fps, 1, 60, 25);
+  const fpsSlider = document.getElementById('codi6-fps');
+  if (fpsSlider && document.activeElement !== fpsSlider) fpsSlider.value = String(fps);
+  const fpsLabel = document.getElementById('codi6-fps-value');
+  if (fpsLabel) fpsLabel.textContent = fps + ' i/s';
+  const chBadge = document.getElementById('codi6-channels-badge');
+  if (chBadge) {
+    const wired = codi6Settings.channels.filter((ch) => ch.wired).length;
+    chBadge.textContent = `${wired} / ${codi6Settings.channels.length} câblé${wired > 1 ? 's' : ''}`;
+  }
+  codi6Settings.channels.forEach((ch) => {
+    const id = Number(ch.id);
+    const eff = ch.effect || {};
+    const ledsEl = document.getElementById(`codi6-ch-${id}-leds`);
+    if (ledsEl && document.activeElement !== ledsEl) {
+      ledsEl.value = String(codi6ClampInt(ch.leds, 0, 999, 0));
+    }
+    const speedVal = document.getElementById(`codi6-ch-${id}-speed-val`);
+    if (speedVal) speedVal.textContent = String(codi6ClampInt(eff.speed, 0, 100, 50));
+    const brightVal = document.getElementById(`codi6-ch-${id}-bright-val`);
+    if (brightVal) brightVal.textContent = String(codi6ClampInt(eff.brightness, 0, 100, 60));
+    const hex1 = document.getElementById(`codi6-ch-${id}-color-hex`);
+    if (hex1) hex1.textContent = codi6RgbToHex(eff.color);
+    const hex2 = document.getElementById(`codi6-ch-${id}-color2-hex`);
+    if (hex2) hex2.textContent = codi6RgbToHex(eff.color2);
+  });
+  codi6RenderPreview();
+}
+
+/* ── Aperçu canvas (100 % client, aucun PNG serveur) ───────── */
+
+function codi6HsvToRgb(h, s, v) {
+  const c = v * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = v - c;
+  const table = [[c, x, 0], [x, c, 0], [0, c, x], [0, x, c], [x, 0, c], [c, 0, x]];
+  const seg = table[Math.floor(h / 60) % 6] || [0, 0, 0];
+  return [(seg[0] + m) * 255, (seg[1] + m) * 255, (seg[2] + m) * 255];
+}
+
+/** Couleur d'une LED pour l'aperçu (même esprit que effects.h). */
+function codi6LedColor(ch, index, count) {
+  const eff = ch.effect || {};
+  const bright = codi6ClampInt(eff.brightness, 0, 100, 60) / 100;
+  const c1 = codi6Triplet(eff.color, [255, 80, 0]);
+  const c2 = codi6Triplet(eff.color2, [255, 0, 0]);
+  const t = count > 0 ? index / count : 0;
+  let rgb;
+  switch (eff.mode) {
+    case 'static':
+      rgb = c1;
+      break;
+    case 'rainbow':
+      rgb = codi6HsvToRgb((t * 360) % 360, 1, 1);
+      break;
+    case 'breathe': {
+      const wave = 0.35 + 0.65 * Math.abs(Math.sin(index * 0.35 + 0.6));
+      rgb = c1.map((v) => v * wave);
+      break;
+    }
+    case 'chase':
+      rgb = (index % 2 === 0) ? c1 : c2;
+      break;
+    case 'fire': {
+      const jitter = 0.65 + 0.35 * Math.abs(Math.sin(index * 1.7));
+      rgb = c1.map((v, i) => (v * (1 - t) + c2[i] * t) * jitter);
+      break;
+    }
+    case 'off':
+    default:
+      rgb = [0, 0, 0];
+  }
+  return rgb.map((v) => Math.round(Math.max(0, Math.min(255, v * bright))));
+}
+
+function codi6RenderPreview() {
+  const canvas = document.getElementById('codi6-preview');
+  if (!canvas || !canvas.getContext) return;
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width;
+  const H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.25)';
+  ctx.fillRect(0, 0, W, H);
+  const badge = document.getElementById('codi6-preview-badge');
+  if (!codi6Settings) {
+    if (badge) badge.textContent = '—';
+    return;
+  }
+  const channels = codi6Settings.channels || [];
+  const rows = channels.length || 1;
+  const padX = 28;
+  const usable = W - padX - 8;
+  const rowH = H / rows;
+  let total = 0;
+  channels.forEach((ch, row) => {
+    const cy = row * rowH + rowH / 2;
+    ctx.fillStyle = 'rgba(180, 190, 220, 0.75)';
+    ctx.font = '11px ui-monospace, monospace';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(String(ch.id), 8, cy);
+    const count = ch.wired ? codi6ClampInt(ch.leds, 0, 999, 0) : 0;
+    total += count;
+    if (count <= 0) {
+      ctx.fillStyle = 'rgba(140, 150, 190, 0.4)';
+      ctx.font = '10px sans-serif';
+      ctx.fillText(ch.wired ? '0 LED' : 'non câblé', padX, cy);
+      return;
+    }
+    const spacing = usable / count;
+    const radius = Math.max(1.2, Math.min(8, spacing * 0.42));
+    for (let i = 0; i < count; i++) {
+      const [r, g, b] = codi6LedColor(ch, i, count);
+      ctx.beginPath();
+      ctx.fillStyle = `rgb(${r},${g},${b})`;
+      ctx.arc(padX + spacing * (i + 0.5), cy, radius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  });
+  if (badge) badge.textContent = `${total} LED`;
+}
+
+/* ── Carte statut ─────────────────────────────────────────── */
+
+function codi6RenderStatus() {
+  const el = document.getElementById('codi6-status');
+  const badge = document.getElementById('codi6-badge');
+  if (!el) return;
+  const st = codi6Status;
+  if (!st) {
+    el.innerHTML = '<p class="hint">Statut CODI6 indisponible (serveur injoignable).</p>';
+    if (badge) { badge.textContent = 'Inconnu'; badge.className = 'badge err'; }
+    return;
+  }
+  const link = st.connected ? 'commandes acquittées'
+    : (st.detected ? 'détecté (aucun acquittement récent)' : 'non détecté');
+  const rows = [`
+    <div class="codi6-stat"><span class="codi6-stat-label">Port série</span>
+      <span class="codi6-stat-value">${st.port ? escapeHtml(st.port) : '—'}</span></div>
+    <div class="codi6-stat"><span class="codi6-stat-label">Lien</span>
+      <span class="codi6-stat-value">${escapeHtml(link)}</span></div>
+    <div class="codi6-stat"><span class="codi6-stat-label">Firmware actif</span>
+      <span class="codi6-stat-value">${st.firmware ? escapeHtml('v' + st.firmware) : '—'}</span></div>`];
+  if (!st.available) {
+    rows.push(`<div class="codi6-status-error">⚠ <strong>pyserial n'est pas installé</strong> — le
+      boîtier ne peut pas être piloté.<br><code>pip install "pyserial>=3.5"</code></div>`);
+  } else if (!st.detected) {
+    rows.push(`<div class="codi6-status-error">⚠ <strong>Aucun CODI6 détecté</strong>
+      (VID:PID 1a86:7523)${st.error ? '<br>' + escapeHtml(String(st.error)) : ''}</div>`);
+  } else if (st.error) {
+    rows.push(`<div class="codi6-status-error">⚠ ${escapeHtml(String(st.error))}</div>`);
+  }
+  if (codi6LastPush) {
+    rows.push(codi6LastPush.ok
+      ? '<div class="codi6-status-note" style="color: var(--ok);">✓ Dernière poussée acquittée par le boîtier</div>'
+      : `<div class="codi6-status-note">Dernière poussée non acquittée :
+          ${escapeHtml((codi6LastPush.errors || [])[0] || 'échec')}</div>`);
+  }
+  el.innerHTML = rows.join('');
+  if (badge) {
+    if (!st.available) { badge.textContent = 'pyserial manquant'; badge.className = 'badge err'; }
+    else if (st.connected) { badge.textContent = 'Connecté'; badge.className = 'badge ok'; }
+    else if (st.detected) { badge.textContent = 'Détecté'; badge.className = 'badge'; }
+    else { badge.textContent = 'Non détecté'; badge.className = 'badge err'; }
+  }
+}
+
+/* ── Carte firmware + flash ───────────────────────────────── */
+
+function codi6RenderFirmware() {
+  const info = document.getElementById('codi6-fw-info');
+  const badge = document.getElementById('codi6-fw-badge');
+  const btn = document.getElementById('codi6-btn-flash');
+  if (!info) return;
+  const fw = codi6Firmware;
+  if (!fw) {
+    info.innerHTML = '<p class="hint">Métadonnées du firmware indisponibles (serveur injoignable).</p>';
+    if (badge) { badge.textContent = '—'; badge.className = 'badge'; }
+    if (btn) btn.disabled = true;
+    return;
+  }
+  const built = !!fw.built && !!fw.hex_present;
+  const rows = [
+    `<div class="codi6-fw-row"><span class="k">Version</span><b>${escapeHtml(fw.version || '—')}</b></div>`,
+    `<div class="codi6-fw-row"><span class="k">Compilé</span><b>${fw.built_at ? escapeHtml(String(fw.built_at)) : '—'}</b></div>`,
+    `<div class="codi6-fw-row"><span class="k">Taille</span><b>${fw.flash_bytes ? escapeHtml(String(fw.flash_bytes)) + ' o flash' : '—'}${fw.ram_bytes ? ' · ' + escapeHtml(String(fw.ram_bytes)) + ' o RAM' : ''}</b></div>`,
+    `<div class="codi6-fw-row"><span class="k">SHA-256</span><b>${fw.sha256 ? escapeHtml(String(fw.sha256).slice(0, 16)) + '…' : '—'}</b></div>`,
+    `<div class="codi6-fw-row"><span class="k">avrdude</span><b>${fw.avrdude ? escapeHtml(String(fw.avrdude)) : 'absent'}</b></div>`,
+  ];
+  if (fw.error) rows.push(`<div class="codi6-fw-missing">⚠ ${escapeHtml(String(fw.error))}</div>`);
+  if (!built) {
+    rows.push(`<div class="codi6-fw-missing">⚠ Aucun binaire compilé embarqué : le flash depuis
+      l'UI est indisponible (voir <code>firmware/codi6/README.md</code>).</div>`);
+  }
+  if (!fw.avrdude) {
+    rows.push(`<div class="codi6-fw-missing">⚠ <code>avrdude</code> est introuvable dans le PATH :
+      le flash depuis l'UI est indisponible.</div>`);
+  }
+  info.innerHTML = rows.join('');
+  if (badge) {
+    if (built && fw.avrdude) { badge.textContent = 'Prêt'; badge.className = 'badge ok'; }
+    else { badge.textContent = built ? 'avrdude manquant' : 'non compilé'; badge.className = 'badge err'; }
+  }
+  if (btn) {
+    const canFlash = built && !!fw.avrdude && !codi6FlashBusy;
+    btn.disabled = !canFlash;
+    btn.title = codi6FlashBusy ? 'Flash en cours…'
+      : (canFlash ? 'Écrire le firmware embarqué dans le boîtier (avrdude)'
+        : 'Flash indisponible (binaire ou avrdude manquant)');
+  }
+}
+
+/** Affiche le résultat (succès / échec) du dernier flash. */
+function codi6RenderFlashResult(kind, html) {
+  const el = document.getElementById('codi6-flash-result');
+  if (!el) return;
+  el.className = `codi6-flash-result${kind ? ' ' + kind : ''}`;
+  el.innerHTML = html;
+}
+
+/** Flashe le firmware embarqué depuis l'UI (POST /api/codi6/firmware/flash). */
+async function codi6Flash() {
+  const btn = document.getElementById('codi6-btn-flash');
+  if (codi6FlashBusy || !btn || btn.disabled) return;
+  const progress = document.getElementById('codi6-flash-progress');
+  const fill = document.getElementById('codi6-flash-fill');
+  const status = document.getElementById('codi6-flash-status');
+  const result = document.getElementById('codi6-flash-result');
+  codi6FlashBusy = true;
+  codi6RenderFirmware();          // grise le bouton pendant le flash
+  if (result) { result.className = 'codi6-flash-result hidden'; result.innerHTML = ''; }
+  if (progress) progress.classList.remove('hidden');
+  if (fill) fill.style.width = '6%';
+  if (status) status.textContent = 'Flash en cours… ne débranchez pas le boîtier.';
+  const started = Date.now();
+  let ticks = 0;
+  codi6FlashTimer = setInterval(() => {
+    ticks += 1;
+    const elapsed = (Date.now() - started) / 1000;
+    if (fill) fill.style.width = Math.min(94, 6 + ticks * 5) + '%';
+    if (status) {
+      status.textContent = `Flash en cours — ${elapsed.toFixed(0)} s (≈ 20 s attendues).`
+        + ' Ne débranchez pas le boîtier.';
+    }
+  }, 1000);
+  let data = null;
+  let err = null;
+  try {
+    data = await apiFetch('/codi6/firmware/flash', {
+      method: 'POST',
+      timeout: 150000,
+      body: JSON.stringify({}),
+    });
+  } catch (e) {
+    err = e;
+  }
+  if (codi6FlashTimer) {
+    clearInterval(codi6FlashTimer);
+    codi6FlashTimer = null;
+  }
+  codi6FlashBusy = false;
+  if (progress) progress.classList.add('hidden');
+  if (fill) fill.style.width = '0%';
+  const elapsed = ((Date.now() - started) / 1000).toFixed(1);
+  if (data && data.ok) {
+    const fw = codi6Firmware || {};
+    codi6RenderFlashResult('ok',
+      `✅ <b>${escapeHtml(data.message || 'Firmware installé')}</b><br>`
+      + `Durée ${escapeHtml(String(data.duration_s !== undefined ? data.duration_s : elapsed))} s`
+      + (fw.sha256 ? ` · SHA-256 <code>${escapeHtml(String(fw.sha256).slice(0, 16))}…</code>` : '')
+      + (data.port ? ` · port <code>${escapeHtml(String(data.port))}</code>` : '')
+      + '<br>Le port série a été rouvert et l\'état courant ré-appliqué.');
+    toast('💾 ' + (data.message || 'Firmware installé'), 'success');
+  } else {
+    const message = err ? codi6ErrorMessage(err)
+      : String((data && (data.message || data.error)) || 'flash impossible');
+    const flashed = !!(data && data.flashed);
+    codi6RenderFlashResult('err',
+      `❌ <b>${flashed ? 'Firmware écrit, mais le boîtier n\'a pas répondu'
+        : 'Flash impossible'}</b><br>${escapeHtml(message)}`
+      + (data && data.duration_s !== undefined
+        ? `<br>Durée ${escapeHtml(String(data.duration_s))} s` : '')
+      + (data && data.hex ? `<br>Binaire : <code>${escapeHtml(String(data.hex))}</code>` : ''));
+    toast('⚠ ' + message, 'error');
+  }
+  codi6RenderFirmware();
+  if (typeof refreshCodi6 === 'function') await refreshCodi6();
+}
+
+/* ── Chargement / hydratation ─────────────────────────────── */
+
+async function refreshCodi6Status() {
+  try {
+    codi6Status = await apiFetch('/codi6/status');
+  } catch (err) {
+    codi6Status = null;
+  }
+  codi6RenderStatus();
+}
+
+async function loadCodi6Firmware() {
+  try {
+    codi6Firmware = await apiFetch('/codi6/firmware/info');
+  } catch (err) {
+    codi6Firmware = null;
+  }
+  codi6RenderFirmware();
+}
+
+/** Charge l'état « courant » CODI6 (GET /api/codi6/settings) et le rend. */
+async function loadCodi6Settings() {
+  try {
+    const settings = await apiFetch('/codi6/settings');
+    if (settings && Array.isArray(settings.channels)) {
+      codi6Settings = settings;
+    }
+  } catch (err) {
+    console.warn('[codi6] réglages non chargés :', err);
+    codi6Settings = null;
+  }
+  codi6RenderChannels();
+  scheduleDirtyUpdate();
+  return codi6Settings;
+}
+
+/** Recharge tout l'onglet (bascule d'onglet, après un flash). */
+async function refreshCodi6() {
+  if (!document.getElementById('codi6-status')) return;
+  await loadCodi6Settings();
+  await refreshCodi6Status();
+  await loadCodi6Firmware();
+}
+
+/* ── Application temps réel (débounce 400 ms) ─────────────── */
+
+/** Applique les réglages CODI6 au boîtier (débouncé, comme le LCD Kraken). */
+function scheduleCodiApply() {
+  if (codi6ApplyTimer) clearTimeout(codi6ApplyTimer);
+  codi6ApplyTimer = setTimeout(() => {
+    codi6ApplyTimer = null;
+    codi6ApplyNow();
+  }, 400);
+}
+
+/** POST /api/codi6/apply — l'état mémoire suit toujours, le boîtier acquitte. */
+async function codi6ApplyNow() {
+  if (!codi6Settings) return null;
+  const payload = {
+    channels: codi6Settings.channels.map((ch) => ({
+      id: ch.id,
+      wired: !!ch.wired,
+      pin: ch.pin === undefined ? null : ch.pin,
+      leds: ch.leds,
+      effect: Object.assign({}, ch.effect),
+    })),
+    device: { fps: codi6Settings.device.fps },
+  };
+  try {
+    const data = await apiFetch('/codi6/apply', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    if (data && data.settings && Array.isArray(data.settings.channels)) {
+      // Le serveur normalise (bornes, quota total) : on adopte sa version.
+      const changed = JSON.stringify(data.settings) !== JSON.stringify(codi6Settings);
+      codi6Settings = data.settings;
+      if (changed) codi6RenderChannels();
+      codi6UpdateDisplays();
+    }
+    const push = data && data.push;
+    if (push) {
+      codi6LastPush = {
+        ok: !!push.ok,
+        errors: Array.isArray(push.errors) ? push.errors : [],
+      };
+      if (!push.ok && codi6Status && codi6Status.connected) {
+        toast('⚠ CODI6 : ' + (codi6LastPush.errors[0] || 'commande refusée'), 'error');
+      }
+      codi6RenderStatus();
+    }
+    scheduleDirtyUpdate();
+    return data;
+  } catch (err) {
+    toast('⚠ CODI6 non appliqué : ' + codi6ErrorMessage(err), 'error');
+    refreshCodi6();
+    return null;
+  }
+}
+
+/** Mutations locales des réglages CODI6 (miroir des règles serveur). */
+function codi6SetChannelField(chId, field, value) {
+  const ch = codi6ChannelById(chId);
+  if (!ch) return;
+  const eff = ch.effect || (ch.effect = {});
+  const maxLeds = codi6ClampInt((codi6Settings.device || {}).max_leds_per_channel,
+    1, CODI6_LEDS_MAX_DEFAULT, CODI6_LEDS_MAX_DEFAULT);
+  switch (field) {
+    case 'leds':
+      ch.leds = ch.wired ? codi6ClampInt(value, 0, maxLeds, 0) : 0;
+      codi6ApplyQuotaLocal();
+      break;
+    case 'mode':
+      eff.mode = CODI6_EFFECTS.some((e) => e.id === value) ? value : 'off';
+      break;
+    case 'color': {
+      const rgb = codi6HexToRgb(value);
+      if (rgb) eff.color = rgb;
+      break;
+    }
+    case 'color2': {
+      const rgb = codi6HexToRgb(value);
+      if (rgb) eff.color2 = rgb;
+      break;
+    }
+    case 'speed':
+      eff.speed = codi6ClampInt(value, 0, 100, eff.speed ?? 50);
+      break;
+    case 'brightness':
+      eff.brightness = codi6ClampInt(value, 0, 100, eff.brightness ?? 60);
+      break;
+    case 'direction':
+      eff.direction = value === 'rev' ? 'rev' : 'fwd';
+      break;
+    default:
+      break;
+  }
+}
+
+/** Quota partagé : ré-alloue les longueurs (comme config.apply_led_quota). */
+function codi6ApplyQuotaLocal() {
+  if (!codi6Settings) return;
+  const quota = codi6ClampInt((codi6Settings.device || {}).max_total_leds,
+    1, CODI6_QUOTA_DEFAULT, CODI6_QUOTA_DEFAULT);
+  let remaining = quota;
+  codi6Settings.channels.forEach((ch) => {
+    if (!ch.wired) { ch.leds = 0; return; }
+    const declared = codi6ClampInt(ch.leds, 0, CODI6_LEDS_MAX_DEFAULT,
+      CODI6_LEDS_DEFAULT);
+    const granted = Math.max(0, Math.min(declared, remaining));
+    ch.leds = granted;
+    remaining -= granted;
+  });
+}
+
+/** Bascule « câblé / non câblé » d'un connecteur (les 5-6 sont libres au départ). */
+function codi6ToggleWired(chId) {
+  const ch = codi6ChannelById(chId);
+  if (!ch) return;
+  ch.wired = !ch.wired;
+  if (ch.wired) {
+    if (!ch.pin && CODI6_FREE_PINS[Number(chId)]) ch.pin = CODI6_FREE_PINS[Number(chId)];
+    if (!ch.leds) ch.leds = CODI6_LEDS_DEFAULT;
+  } else {
+    ch.leds = 0;
+  }
+  codi6ApplyQuotaLocal();
+  codi6RenderChannels();
+  scheduleDirtyUpdate();
+  scheduleCodiApply();
+}
+
+/** Délégation d'événements sur la liste des connecteurs. */
+function codi6BindChannels() {
+  const container = document.getElementById('codi6-channels');
+  if (!container) return;
+  const onEdit = (event) => {
+    const el = event.target;
+    if (!el || !el.dataset) return;
+    if (el.dataset.action === 'wired') {
+      codi6ToggleWired(el.dataset.ch);
+      return;
+    }
+    const field = el.dataset.field;
+    const chId = el.dataset.ch;
+    if (!field || !chId) return;
+    codi6SetChannelField(chId, field, el.value);
+    codi6UpdateDisplays();
+    scheduleDirtyUpdate();
+    scheduleCodiApply();
+  };
+  container.addEventListener('input', onEdit);
+  container.addEventListener('change', onEdit);
+  container.addEventListener('click', (event) => {
+    const el = event.target;
+    if (el && el.dataset && el.dataset.action === 'wired') {
+      codi6ToggleWired(el.dataset.ch);
+    }
+  });
+
+  const fps = document.getElementById('codi6-fps');
+  if (fps) {
+    const onFps = (event) => {
+      if (!codi6Settings) return;
+      codi6Settings.device = codi6Settings.device || {};
+      codi6Settings.device.fps = codi6ClampInt(event.target.value, 1, 60, 25);
+      const label = document.getElementById('codi6-fps-value');
+      if (label) label.textContent = codi6Settings.device.fps + ' i/s';
+      scheduleDirtyUpdate();
+      scheduleCodiApply();
+    };
+    fps.addEventListener('input', onFps);
+    fps.addEventListener('change', onFps);
+  }
+
+  const flashBtn = document.getElementById('codi6-btn-flash');
+  if (flashBtn) flashBtn.addEventListener('click', codi6Flash);
+}
+
+/* ═══════════════════════════════════════════════════════════
+   AURA — contrôleur ASUS de la carte mère (HID 0b05:18f3)
+   ────────────────────────────────────────────────────────────
+   Même modèle que le CODI6 : POST /api/aura/apply (débouncé
+   400 ms) ; la persistance reste POST /api/save. L'état
+   « courant » est ce que le serveur mémoire (GET
+   /api/aura/settings) et la RÉFÉRENCE est la section `aura` de
+   GET /api/saved.
+
+   Deux limites sont MONTRÉES, jamais cachées :
+     · en mode « effet », les LED soudées de la carte ET les
+       headers RGB 12 V sont le MÊME canal (canal 0) ;
+     · un mode dynamique s'applique à TOUS les canaux — seul
+       « Statique » permet une couleur par zone.
+   ═══════════════════════════════════════════════════════════ */
+
+/** Modes du contrôleur — miroir de ballistix/config.py:AURA_MODES. */
+const AURA_MODES = [
+  { id: 'off', label: 'Éteint' },
+  { id: 'static', label: 'Statique' },
+  { id: 'breathing', label: 'Respiration' },
+  { id: 'cycle', label: 'Cycle' },
+  { id: 'rainbow', label: 'Arc-en-ciel' },
+];
+const AURA_DYNAMIC_MODES = ['breathing', 'cycle', 'rainbow'];
+const AURA_VID = '0b05';
+const AURA_PID = '18f3';
+
+/** Section courante (miroir de GET /api/aura/settings). */
+let auraSettings = null;
+/** Dernier statut (GET /api/aura/status). */
+let auraStatusData = null;
+/** Dernière poussée (POST /api/aura/apply → push). */
+let auraLastPush = null;
+let auraApplyTimer = null;
+let auraIdentifyBusy = false;
+
+function auraModeLabel(mode) {
+  const found = AURA_MODES.find((m) => m.id === mode);
+  return found ? found.label : String(mode || '—');
+}
+
+function auraClampInt(value, lo, hi, fallback) {
+  const n = parseInt(value, 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(lo, Math.min(hi, n));
+}
+
+function auraTriplet(value, fallback) {
+  const src = Array.isArray(value) ? value : [];
+  return [0, 1, 2].map((i) => auraClampInt(src[i], 0, 255, fallback[i]));
+}
+
+function auraRgbToHex(rgb) {
+  const [r, g, b] = auraTriplet(rgb, [0, 0, 0]);
+  return '#' + [r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('');
+}
+
+function auraHexToRgb(hex) {
+  const text = String(hex || '').replace('#', '').trim();
+  if (!/^[0-9a-fA-F]{6}$/.test(text)) return [0, 0, 0];
+  return [
+    parseInt(text.slice(0, 2), 16),
+    parseInt(text.slice(2, 4), 16),
+    parseInt(text.slice(4, 6), 16),
+  ];
+}
+
+function auraErrorMessage(err) {
+  if (!err) return 'erreur inconnue';
+  if (typeof err === 'string') return err;
+  if (err.detail) return typeof err.detail === 'string' ? err.detail : JSON.stringify(err.detail);
+  return err.message || String(err);
+}
+
+/**
+ * Normalise une section `aura` pour un diff stable (mêmes règles que
+ * ballistix/config.py:normalize_aura — mode global, couleurs bornées,
+ * zones id 0 = carte puis headers ARGB, topologie jamais inventée).
+ * @param {Object} section
+ * @returns {Object}
+ */
+function normalizeAuraSection(section) {
+  const src = (section && typeof section === 'object') ? section : {};
+  const device = (src.device && typeof src.device === 'object') ? src.device : {};
+  const topology = (src.topology && typeof src.topology === 'object') ? src.topology : null;
+  const rawZones = Array.isArray(src.zones) ? src.zones : [];
+  const byId = {};
+  rawZones.forEach((zone, index) => {
+    if (!zone || typeof zone !== 'object') return;
+    const id = auraClampInt(zone.id, 0, 8, index);
+    if (!Object.prototype.hasOwnProperty.call(byId, id)) byId[id] = zone;
+  });
+  let highest = Math.max(1, ...Object.keys(byId).map((k) => Number(k)));
+  if (topology) {
+    highest = Math.max(highest, auraClampInt(topology.argb_channels, 0, 8, 0));
+  }
+  const zones = [];
+  for (let id = 0; id <= highest; id++) {
+    const zone = byId[id] || {};
+    zones.push({
+      id: id,
+      kind: id === 0 ? 'board' : 'argb',
+      on: !!zone.on,
+      color: auraTriplet(zone.color, id === 0 ? [255, 0, 0] : [0, 0, 0]),
+      leds: auraClampInt(zone.leds, 0, 500, 0),
+    });
+  }
+  const mode = AURA_MODES.some((m) => m.id === src.mode) ? src.mode : 'static';
+  return {
+    enabled: src.enabled === undefined ? true : !!src.enabled,
+    device: {
+      vid: AURA_VID,
+      pid: AURA_PID,
+      hidraw: typeof device.hidraw === 'string' && device.hidraw.startsWith('/dev/')
+        ? device.hidraw : null,
+    },
+    board: typeof src.board === 'string' && src.board ? src.board : 'ASUS TUF Gaming X570-PLUS',
+    mode: mode,
+    color: auraTriplet(src.color, [255, 0, 0]),
+    speed: auraClampInt(src.speed, 0, 100, 50),
+    brightness: auraClampInt(src.brightness, 0, 100, 100),
+    zones: zones,
+    commit_nvram: !!src.commit_nvram,
+  };
+}
+
+/** Zones du contrôleur = zones de l'état + adresse/canal venus du statut. */
+function auraWireZones() {
+  const settings = auraSettings || {};
+  const zones = Array.isArray(settings.zones) ? settings.zones : [];
+  const wire = (auraStatusData && Array.isArray(auraStatusData.zones))
+    ? auraStatusData.zones : [];
+  const byId = {};
+  wire.forEach((entry) => { byId[Number(entry.zone_id)] = entry; });
+  return zones.map((zone) => {
+    const id = Number(zone.id);
+    const w = byId[id] || {};
+    const channel = w.effect_channel !== undefined ? w.effect_channel
+      : (id === 0 ? 0 : id);
+    return {
+      id: id,
+      kind: id === 0 ? 'board' : 'argb',
+      label: zone.label || (id === 0 ? 'LED soudées (+ headers RGB 12V)'
+        : ('Header ARGB ' + id)),
+      on: !!zone.on,
+      color: auraTriplet(zone.color, id === 0 ? [255, 0, 0] : [0, 0, 0]),
+      leds: auraClampInt(zone.leds, 0, 500, 0),
+      effect_channel: channel,
+      address: w.address || (`Aura ${AURA_VID}:${AURA_PID} · canal ${channel}`),
+      slots: w.slots,
+      includes_12v_headers: auraClampInt(w.includes_12v_headers, 0, 64, 0),
+      onboard_leds: w.onboard_leds === undefined || w.onboard_leds === null
+        ? null : auraClampInt(w.onboard_leds, 0, 1024, 0),
+    };
+  });
+}
+
+/** Un mode dynamique interdit toute couleur/zone ciblée (limite du protocole). */
+function auraZonesLocked() {
+  if (!auraSettings) return true;
+  return auraSettings.mode !== 'static';
+}
+
+function auraZoneHTML(zone) {
+  const locked = auraZonesLocked();
+  const hex = auraRgbToHex(zone.color);
+  const disabled = locked ? ' disabled' : '';
+  const notes = [];
+  if (zone.kind === 'board') {
+    const count = zone.includes_12v_headers;
+    const label = count > 0
+      ? `ⓘ inclut les ${count} headers RGB 12V : impossible de les éteindre séparément en mode effet`
+      : 'ⓘ inclut aussi les headers RGB 12V (nombre non sondé) : impossible de les éteindre séparément en mode effet';
+    notes.push(`<div class="aura-zone-note">${escapeHtml(label)}</div>`);
+  }
+  if (locked) {
+    notes.push(`<div class="aura-zone-locked">Mode global « ${escapeHtml(auraModeLabel(auraSettings.mode))} » :
+      la carte applique l'effet à TOUS les canaux — couleur et interrupteur par zone ne
+      s'appliquent qu'en mode Statique.</div>`);
+  }
+  return `
+    <div class="aura-zone${locked ? ' locked' : ''}" data-zone="${zone.id}">
+      <div class="aura-zone-head">
+        <span class="aura-zone-title">${escapeHtml(zone.label)}</span>
+        <button type="button" class="codi6-ch-action" data-zone="${zone.id}"
+                data-action="identify"${auraIdentifyBusy ? ' disabled' : ''}>🧪 Identifier cette zone</button>
+      </div>
+      <div class="aura-zone-addr">${escapeHtml(zone.address)}</div>
+      <div class="aura-zone-row">
+        <label class="aura-check">
+          <input type="checkbox" id="aura-zone-${zone.id}-on" data-zone="${zone.id}"
+                 data-field="on"${zone.on ? ' checked' : ''}${disabled}>
+          <span>Allumée</span>
+        </label>
+        <div class="codi6-field">
+          <span>Couleur de la zone</span>
+          <div class="codi6-color-row">
+            <input type="color" class="codi6-color" id="aura-zone-${zone.id}-color"
+                   data-zone="${zone.id}" data-field="color"
+                   value="${hex}"${disabled}>
+            <span class="codi6-hex" id="aura-zone-${zone.id}-color-hex">${hex}</span>
+          </div>
+        </div>
+      </div>
+      ${notes.join('')}
+    </div>`;
+}
+
+/* ── Rendu ─────────────────────────────────────────────────── */
+
+function auraRenderZones() {
+  const container = document.getElementById('aura-zones');
+  const hint = document.getElementById('aura-zones-hint');
+  if (!container) return;
+  if (!auraSettings) {
+    container.innerHTML = '';
+    if (hint) hint.classList.remove('hidden');
+    return;
+  }
+  if (hint) hint.classList.add('hidden');
+  const zones = auraWireZones();
+  container.innerHTML = zones.map(auraZoneHTML).join('');
+  auraUpdateDisplays();
+}
+
+function auraRenderStatus() {
+  const el = document.getElementById('aura-status');
+  const badge = document.getElementById('aura-badge');
+  const topoEl = document.getElementById('aura-topology');
+  const topoBadge = document.getElementById('aura-topo-badge');
+  if (!el) return;
+  const st = auraStatusData;
+  if (!st) {
+    el.innerHTML = '<p class="hint">Statut Aura indisponible (serveur injoignable).</p>';
+    if (badge) { badge.textContent = 'Inconnu'; badge.className = 'badge err'; }
+    return;
+  }
+  const rows = [`
+    <div class="codi6-stat"><span class="codi6-stat-label">Contrôleur</span>
+      <span class="codi6-stat-value">${escapeHtml(st.board || 'ASUS Aura')}</span></div>
+    <div class="codi6-stat"><span class="codi6-stat-label">Nœud hidraw</span>
+      <span class="codi6-stat-value">${st.hidraw ? escapeHtml(st.hidraw) : '—'}</span></div>
+    <div class="codi6-stat"><span class="codi6-stat-label">Firmware</span>
+      <span class="codi6-stat-value">${st.firmware ? escapeHtml(st.firmware) : '—'}</span></div>`];
+  const cand = Array.isArray(st.candidates) ? st.candidates : [];
+  rows.push(`<div class="codi6-stat"><span class="codi6-stat-label">Interfaces HID</span>
+      <span class="codi6-stat-value">${cand.length
+        ? escapeHtml(cand.map((c) => (c.node || '?') + (c.interface ? ' [' + c.interface + ']' : '')).join(' · '))
+        : '—'}</span></div>`);
+  if (!st.available) {
+    rows.push(`<div class="codi6-status-error">⚠ <strong>Aucun nœud /dev/hidraw</strong>
+      sur ce système${st.error ? '<br>' + escapeHtml(String(st.error)) : ''}</div>`);
+  } else if (!st.detected) {
+    rows.push(`<div class="codi6-status-error">⚠ <strong>Contrôleur Aura non élu</strong>
+      (sonde EC B0)${st.error ? '<br>' + escapeHtml(String(st.error)) : ''}</div>`);
+  } else if (st.error) {
+    rows.push(`<div class="codi6-status-error">⚠ ${escapeHtml(String(st.error))}</div>`);
+  }
+  if (auraLastPush) {
+    if (auraLastPush.ok && auraLastPush.unchanged) {
+      rows.push('<div class="codi6-status-note" style="color: var(--ok);">✓ Aucune trame à envoyer (état déjà écrit)</div>');
+    } else if (auraLastPush.ok) {
+      rows.push(`<div class="codi6-status-note" style="color: var(--ok);">✓ ${auraLastPush.written || 0} trame(s)
+        écrite(s) sur le contrôleur — il n'acquitte rien</div>`);
+    } else {
+      rows.push(`<div class="codi6-status-note">Dernière écriture refusée :
+        ${escapeHtml((auraLastPush.errors || [])[0] || 'échec')}</div>`);
+    }
+  }
+  el.innerHTML = rows.join('');
+  if (badge) {
+    if (st.detected) { badge.textContent = 'Détecté'; badge.className = 'badge ok'; }
+    else if (st.available) { badge.textContent = 'Non élu'; badge.className = 'badge err'; }
+    else { badge.textContent = 'Absent'; badge.className = 'badge err'; }
+  }
+  if (topoEl) {
+    const topo = st.topology;
+    if (!topo) {
+      topoEl.innerHTML = '<p class="hint">Topologie non encore sondée : lancez la sonde '
+        + '(<code>tools/aura_probe.py</code>) ou vérifiez que le contrôleur répond.</p>';
+      if (topoBadge) { topoBadge.textContent = 'Inconnue'; topoBadge.className = 'badge'; }
+    } else {
+      const onboard = auraClampInt(topo.onboard_leds, 0, 1024, 0);
+      const headers = auraClampInt(topo.rgb12v_headers, 0, 1024, 0);
+      const argb = auraClampInt(topo.argb_channels, 0, 8, 0);
+      topoEl.innerHTML = `
+        <div class="codi6-stat"><span class="codi6-stat-label">Canaux ARGB</span>
+          <span class="codi6-stat-value">${argb}</span></div>
+        <div class="codi6-stat"><span class="codi6-stat-label">LED soudées</span>
+          <span class="codi6-stat-value">${onboard}</span></div>
+        <div class="codi6-stat"><span class="codi6-stat-label">Headers 12 V</span>
+          <span class="codi6-stat-value">${headers}</span></div>
+        <div class="codi6-stat"><span class="codi6-stat-label">Résumé</span>
+          <span class="codi6-stat-value">${argb} canal${argb > 1 ? 'aux' : ''} ARGB ·
+          ${onboard} LED carte · ${headers} header${headers > 1 ? 's' : ''} 12V</span></div>
+        <div class="codi6-stat"><span class="codi6-stat-label">Source</span>
+          <span class="codi6-stat-value">${escapeHtml(st.topology_source === 'hidraw'
+            ? 'lue sur la carte (EC B0)' : 'figée par un Enregistrer')}</span></div>`;
+      if (topoBadge) { topoBadge.textContent = 'Lue'; topoBadge.className = 'badge ok'; }
+    }
+  }
+}
+
+function auraUpdateDisplays() {
+  if (!auraSettings) return;
+  const modeBadge = document.getElementById('aura-mode-badge');
+  if (modeBadge) modeBadge.textContent = auraModeLabel(auraSettings.mode);
+  const speedLabel = document.getElementById('aura-speed-value');
+  const speed = document.getElementById('aura-speed');
+  if (speedLabel) speedLabel.textContent = String(auraSettings.speed);
+  if (speed) speed.value = String(auraSettings.speed);
+  const brightLabel = document.getElementById('aura-brightness-value');
+  const bright = document.getElementById('aura-brightness');
+  if (brightLabel) brightLabel.textContent = String(auraSettings.brightness);
+  if (bright) bright.value = String(auraSettings.brightness);
+  const colorHex = document.getElementById('aura-color-hex');
+  const colorInput = document.getElementById('aura-color');
+  if (colorHex) colorHex.textContent = auraRgbToHex(auraSettings.color);
+  if (colorInput) colorInput.value = auraRgbToHex(auraSettings.color);
+  const modeSelect = document.getElementById('aura-mode');
+  if (modeSelect) modeSelect.value = auraSettings.mode;
+  const nvram = document.getElementById('aura-commit-nvram');
+  if (nvram) nvram.checked = !!auraSettings.commit_nvram;
+  const nvramBadge = document.getElementById('aura-nvram-badge');
+  if (nvramBadge) {
+    nvramBadge.textContent = auraSettings.commit_nvram ? 'NVRAM à écrire' : 'NVRAM non écrite';
+    nvramBadge.className = auraSettings.commit_nvram ? 'badge err' : 'badge';
+  }
+  const zonesBadge = document.getElementById('aura-zones-badge');
+  if (zonesBadge) {
+    const zones = auraWireZones();
+    const on = zones.filter((z) => z.on).length;
+    zonesBadge.textContent = `${zones.length} zone${zones.length > 1 ? 's' : ''} · ${on} allumée${on > 1 ? 's' : ''}`;
+  }
+}
+
+/* ── Chargement / application temps réel ───────────────────── */
+
+/** Charge l'état « courant » Aura (GET /api/aura/settings) et le rend. */
+async function loadAuraSettings() {
+  try {
+    const settings = await apiFetch('/aura/settings');
+    auraSettings = (settings && typeof settings === 'object') ? settings : null;
+  } catch (err) {
+    console.warn('[aura] réglages non chargés :', err);
+    auraSettings = null;
+  }
+  auraRenderZones();
+  auraUpdateDisplays();
+  return auraSettings;
+}
+
+async function refreshAuraStatus() {
+  try {
+    auraStatusData = await apiFetch('/aura/status');
+  } catch (err) {
+    auraStatusData = null;
+  }
+  auraRenderStatus();
+  auraRenderZones();     // les adresses/kanaux viennent du statut
+}
+
+async function refreshAura() {
+  if (!document.getElementById('aura-status')) return;
+  await loadAuraSettings();
+  await refreshAuraStatus();
+}
+
+/** Applique les réglages Aura au contrôleur (débounce 400 ms). */
+function scheduleAuraApply() {
+  if (auraApplyTimer) clearTimeout(auraApplyTimer);
+  auraApplyTimer = setTimeout(() => {
+    auraApplyTimer = null;
+    auraApplyNow();
+  }, 400);
+}
+
+/** POST /api/aura/apply — 1 à 3 trames ; le contrôleur n'acquitte rien. */
+async function auraApplyNow() {
+  if (!auraSettings) return null;
+  const payload = {
+    mode: auraSettings.mode,
+    color: auraSettings.color,
+    speed: auraSettings.speed,
+    brightness: auraSettings.brightness,
+    commit_nvram: !!auraSettings.commit_nvram,
+    zones: auraSettings.zones.map((zone) => ({
+      id: zone.id,
+      on: !!zone.on,
+      color: zone.color,
+    })),
+  };
+  try {
+    const data = await apiFetch('/aura/apply', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    if (data && data.settings && typeof data.settings === 'object') {
+      const changed = JSON.stringify(data.settings) !== JSON.stringify(auraSettings);
+      auraSettings = data.settings;
+      if (changed) auraRenderZones();
+      auraUpdateDisplays();
+    }
+    const push = data && data.push;
+    if (push) {
+      auraLastPush = {
+        ok: !!push.ok,
+        written: Number(push.written) || 0,
+        unchanged: !!push.unchanged,
+        errors: Array.isArray(push.errors) ? push.errors : [],
+      };
+      if (!push.ok && auraStatusData && auraStatusData.detected) {
+        toast('⚠ Aura : ' + (auraLastPush.errors[0] || 'écriture refusée'), 'error');
+      }
+      auraRenderStatus();
+    }
+    scheduleDirtyUpdate();
+    return data;
+  } catch (err) {
+    toast('⚠ Aura non appliqué : ' + auraErrorMessage(err), 'error');
+    refreshAura();
+    return null;
+  }
+}
+
+/** Mutations locales des réglages Aura (miroir des règles serveur). */
+function auraSetZoneField(zoneId, field, value) {
+  if (!auraSettings) return;
+  const zone = (auraSettings.zones || []).find((z) => Number(z.id) === Number(zoneId));
+  if (!zone) return;
+  if (field === 'on') {
+    zone.on = !!value;
+  } else if (field === 'color') {
+    zone.color = typeof value === 'string' ? auraHexToRgb(value) : auraTriplet(value, [0, 0, 0]);
+  }
+}
+
+/** Test d'identification : la zone visée en rouge 8 s, puis restauration. */
+async function auraIdentify(zoneId) {
+  if (auraIdentifyBusy) return;
+  auraIdentifyBusy = true;
+  auraRenderZones();
+  try {
+    const data = await apiFetch('/aura/identify', {
+      method: 'POST',
+      body: JSON.stringify({ zone_id: Number(zoneId) }),
+    });
+    if (data && data.ok) {
+      toast(`🧪 Zone ${zoneId} en rouge ${Math.round(Number(data.seconds) || 8)} s`, 'success');
+    } else {
+      toast('⚠ Identification impossible : ' + auraErrorMessage(data && data.error), 'error');
+    }
+  } catch (err) {
+    toast('⚠ Identification impossible : ' + auraErrorMessage(err), 'error');
+  } finally {
+    auraIdentifyBusy = false;
+    auraRenderZones();
+  }
+}
+
+/** Liaisons DOM de l'onglet Aura (délégation sur la liste des zones). */
+function auraBindControls() {
+  const container = document.getElementById('aura-zones');
+  if (container) {
+    const onEdit = (event) => {
+      const el = event.target;
+      if (!el || !el.dataset || !el.dataset.field) return;
+      const zoneId = el.dataset.zone;
+      const field = el.dataset.field;
+      if (field === 'on') {
+        auraSetZoneField(zoneId, 'on', !!el.checked);
+      } else {
+        auraSetZoneField(zoneId, 'color', el.value);
+      }
+      const hex = document.getElementById(`aura-zone-${zoneId}-color-hex`);
+      if (hex && field === 'color') {
+        hex.textContent = auraRgbToHex(auraHexToRgb(el.value));
+      }
+      auraUpdateDisplays();
+      scheduleDirtyUpdate();
+      scheduleAuraApply();
+    };
+    container.addEventListener('input', onEdit);
+    container.addEventListener('change', onEdit);
+    container.addEventListener('click', (event) => {
+      const el = event.target;
+      if (el && el.dataset && el.dataset.action === 'identify') {
+        auraIdentify(el.dataset.zone);
+      }
+    });
+  }
+
+  const modeSelect = document.getElementById('aura-mode');
+  if (modeSelect) {
+    modeSelect.addEventListener('change', () => {
+      if (!auraSettings) return;
+      auraSettings.mode = AURA_MODES.some((m) => m.id === modeSelect.value)
+        ? modeSelect.value : 'static';
+      auraRenderZones();          // grise/dégrise couleurs et interrupteurs
+      auraUpdateDisplays();
+      scheduleDirtyUpdate();
+      scheduleAuraApply();
+    });
+  }
+
+  const colorInput = document.getElementById('aura-color');
+  if (colorInput) {
+    const onColor = () => {
+      if (!auraSettings) return;
+      auraSettings.color = auraHexToRgb(colorInput.value);
+      auraUpdateDisplays();
+      scheduleDirtyUpdate();
+      scheduleAuraApply();
+    };
+    colorInput.addEventListener('input', onColor);
+    colorInput.addEventListener('change', onColor);
+  }
+
+  const speed = document.getElementById('aura-speed');
+  if (speed) {
+    const onSpeed = () => {
+      if (!auraSettings) return;
+      auraSettings.speed = auraClampInt(speed.value, 0, 100, 50);
+      auraUpdateDisplays();
+      scheduleDirtyUpdate();
+      scheduleAuraApply();
+    };
+    speed.addEventListener('input', onSpeed);
+    speed.addEventListener('change', onSpeed);
+  }
+
+  const brightness = document.getElementById('aura-brightness');
+  if (brightness) {
+    const onBright = () => {
+      if (!auraSettings) return;
+      auraSettings.brightness = auraClampInt(brightness.value, 0, 100, 100);
+      auraUpdateDisplays();
+      scheduleDirtyUpdate();
+      scheduleAuraApply();
+    };
+    brightness.addEventListener('input', onBright);
+    brightness.addEventListener('change', onBright);
+  }
+
+  const nvram = document.getElementById('aura-commit-nvram');
+  if (nvram) {
+    nvram.addEventListener('change', () => {
+      if (!auraSettings) return;
+      auraSettings.commit_nvram = !!nvram.checked;
+      auraUpdateDisplays();
+      scheduleDirtyUpdate();
+    });
+  }
+}
+
+/* ═══════════════════════════════════════════════════════════
    Moteur « dirty » + barre Enregistrer / Annuler
    ────────────────────────────────────────────────────────────
    RÉFÉRENCE = état figé côté serveur (GET /api/saved) : couleurs
@@ -1838,6 +3158,12 @@ function normalizeReference(ref) {
           : Number(display.interval !== undefined ? display.interval : 10),
       },
     },
+    // CODI6 : la référence est la section `codi6` persistée (le boîtier n'a
+    // aucun readback d'état). Normalisée pour un diff stable.
+    codi6: normalizeCodi6Section(ref && ref.codi6),
+    // Aura (carte mère) : même modèle — la référence est la section `aura`
+    // persistée, le contrôleur ne renvoie ni mode ni couleur courants.
+    aura: normalizeAuraSection(ref && ref.aura),
   };
 }
 
@@ -1979,7 +3305,86 @@ function computeDirtyItems() {
     items.push(`Affichage : ${disp.mode || 'arrêté'} → ${krakenDisplayMode || 'arrêté'}`);
   }
 
-  // 7. Fichiers annulables (image d'écran écrasée / gallery ajoutée ou supprimée)
+  // 7. CODI6 — contrôleur ARGB (quota partagé, 6 connecteurs)
+  if (ref.codi6 && codi6Settings) {
+    const cur = normalizeCodi6Section(codi6Settings);
+    if (cur.device.fps !== ref.codi6.device.fps) {
+      items.push(`CODI6 : cadence ${ref.codi6.device.fps} → ${cur.device.fps} i/s`);
+    }
+    ref.codi6.channels.forEach((refCh) => {
+      const curCh = cur.channels[refCh.id - 1];
+      if (!curCh) return;
+      const label = `CODI6 canal ${refCh.id}`;
+      if (refCh.wired !== curCh.wired) {
+        items.push(`${label} : ${refCh.wired ? 'câblé' : 'non câblé'} → `
+          + `${curCh.wired ? 'câblé' : 'non câblé'}`);
+      }
+      if (refCh.leds !== curCh.leds) {
+        items.push(`${label} : longueur ${refCh.leds} → ${curCh.leds}`);
+      }
+      if (refCh.effect.mode !== curCh.effect.mode) {
+        items.push(`${label} : effet ${codi6EffectLabel(refCh.effect.mode)} → `
+          + `${codi6EffectLabel(curCh.effect.mode)}`);
+      }
+      if (!sameColor(refCh.effect.color, curCh.effect.color)) {
+        items.push(`${label} : couleur ${codi6RgbToHex(refCh.effect.color)} → `
+          + `${codi6RgbToHex(curCh.effect.color)}`);
+      }
+      if (!sameColor(refCh.effect.color2, curCh.effect.color2)) {
+        items.push(`${label} : couleur 2 ${codi6RgbToHex(refCh.effect.color2)} → `
+          + `${codi6RgbToHex(curCh.effect.color2)}`);
+      }
+      if (refCh.effect.speed !== curCh.effect.speed) {
+        items.push(`${label} : vitesse ${refCh.effect.speed} → ${curCh.effect.speed}`);
+      }
+      if (refCh.effect.brightness !== curCh.effect.brightness) {
+        items.push(`${label} : luminosité ${refCh.effect.brightness} → `
+          + `${curCh.effect.brightness}`);
+      }
+      if (refCh.effect.direction !== curCh.effect.direction) {
+        const dirLabel = (d) => (d === 'rev' ? 'retour' : 'aller');
+        items.push(`${label} : sens ${dirLabel(refCh.effect.direction)} → `
+          + `${dirLabel(curCh.effect.direction)}`);
+      }
+    });
+  }
+
+  // 8. Aura — contrôleur de la carte mère (mode GLOBAL, zones)
+  if (ref.aura && auraSettings) {
+    const cur = normalizeAuraSection(auraSettings);
+    if (ref.aura.mode !== cur.mode) {
+      items.push(`Aura : mode ${auraModeLabel(ref.aura.mode)} → `
+        + auraModeLabel(cur.mode));
+    }
+    if (!sameColor(ref.aura.color, cur.color)) {
+      items.push(`Aura : couleur ${auraRgbToHex(ref.aura.color)} → `
+        + auraRgbToHex(cur.color));
+    }
+    if (ref.aura.speed !== cur.speed) {
+      items.push(`Aura : vitesse ${ref.aura.speed} → ${cur.speed}`);
+    }
+    if (ref.aura.brightness !== cur.brightness) {
+      items.push(`Aura : luminosité ${ref.aura.brightness} → ${cur.brightness}`);
+    }
+    if (ref.aura.commit_nvram !== cur.commit_nvram) {
+      items.push('Aura : commit NVRAM de la carte mère '
+        + (cur.commit_nvram ? 'activé' : 'désactivé'));
+    }
+    ref.aura.zones.forEach((refZone) => {
+      const curZone = cur.zones.find((z) => z.id === refZone.id);
+      if (!curZone) return;
+      if (refZone.on !== curZone.on) {
+        items.push(`Aura zone ${refZone.id} : ${refZone.on ? 'allumée' : 'éteinte'}`
+          + ` → ${curZone.on ? 'allumée' : 'éteinte'}`);
+      }
+      if (!sameColor(refZone.color, curZone.color)) {
+        items.push(`Aura zone ${refZone.id} : couleur `
+          + `${auraRgbToHex(refZone.color)} → ${auraRgbToHex(curZone.color)}`);
+      }
+    });
+  }
+
+  // 9. Fichiers annulables (image d'écran écrasée / gallery ajoutée ou supprimée)
   if (pendingChanges) {
     const screens = pendingChanges.screens || [];
     if (screens.length) {
@@ -2542,6 +3947,13 @@ async function rehydrateAfterRestore() {
   await refreshAnimationState();
   await hydrateKrakenControls();
   await loadPendingChanges();
+  // CODI6 : Cancel ré-applique la référence au boîtier (côté serveur) →
+  // l'état « courant » revient à la référence, on le relit puis on re-rend.
+  await loadCodi6Settings();
+  await refreshCodi6Status();
+  // Aura (carte mère) : idem — le restore a ré-émis 1 à 3 trames.
+  await loadAuraSettings();
+  await refreshAuraStatus();
   // Les fichiers ont pu changer (image restaurée / gallery ré-apparue).
   refreshKrakenGallery();
 }
@@ -2813,6 +4225,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
       document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + target));
       if (target === 'kraken') refreshKraken();
+      if (target === 'codi6') refreshCodi6();
+      if (target === 'aura') refreshAura();
     });
   });
 
@@ -2917,6 +4331,15 @@ document.addEventListener('DOMContentLoaded', async () => {
   refreshKrakenGallery();
   refreshDisplayStatus();
 
+  // ── Contrôles CODI6 (délégation d'événements sur la liste des canaux) ──
+  codi6BindChannels();
+  loadCodi6Firmware();
+  refreshCodi6Status();
+
+  // ── Contrôles Aura (carte mère : mode global + zones) ──
+  auraBindControls();
+  refreshAuraStatus();
+
   // ── Connexion (WebSocket ou REST selon disponibilité) ─
   updateConnectionStatus(false);
   await initConnection();
@@ -2932,6 +4355,12 @@ document.addEventListener('DOMContentLoaded', async () => {
   krakenUpdateIntervalLabel();
   await loadPendingChanges();
   await refreshAnimationState();
+  // CODI6 : l'état « courant » (GET /api/codi6/settings) est chargé AVANT le
+  // calcul du dirty — sinon la comparaison à la référence verrait un état vide
+  // et afficherait un faux dirty après un F5.
+  await loadCodi6Settings();
+  // Aura (carte mère) : même règle — l'état courant est chargé AVANT le dirty.
+  await loadAuraSettings();
   refreshDirtyNow();
 
   console.log('✅ Ballistix RGB Controller prêt');
