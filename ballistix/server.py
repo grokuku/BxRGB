@@ -30,6 +30,18 @@ from .effects import (
     normalize_params,
 )
 from .runner import EffectRunner, clamp_framerate, clamp_refresh, clamp_speed
+from .config import sanitize_color
+from .codi6 import (
+    codi6_status,
+    codi6_connect,
+    codi6_close,
+    codi6_get_settings,
+    codi6_update_settings,
+    codi6_apply_state,
+    codi6_save_eeprom,
+    codi6_firmware_info,
+    codi6_flash,
+)
 from .kraken import (
     kraken_available, kraken_detect, kraken_status,
     kraken_initialize, kraken_set_lcd_mode, kraken_set_lcd_image,
@@ -61,15 +73,11 @@ def _sanitize_color(color: Any) -> List[int]:
     ``config.json`` (``int(color[0])`` sans validation) levait ``IndexError``
     ou ``TypeError`` dans le thread du moteur d'animation et l'arrêtait pour
     toujours. Ici : jamais d'exception.
+
+    Délègue à :func:`ballistix.config.sanitize_color` — une seule
+    implémentation de la validation des couleurs dans le projet.
     """
-    try:
-        if not isinstance(color, (list, tuple)) or len(color) < 3:
-            return [0, 0, 0]
-        return [max(0, min(255, int(color[0]))),
-                max(0, min(255, int(color[1]))),
-                max(0, min(255, int(color[2])))]
-    except (TypeError, ValueError):
-        return [0, 0, 0]
+    return sanitize_color(color)
 
 # ── Modèles Pydantic ──────────────────────────────────────────
 
@@ -112,6 +120,7 @@ def _reference_payload(config: dict) -> dict:
     lighting = normalize_lighting(lighting)
 
     kraken_cfg = config.get("kraken") or {}
+    from .config import normalize_codi6
     return {
         "colors": {
             str(key): [list(c) for c in value]
@@ -133,6 +142,10 @@ def _reference_payload(config: dict) -> dict:
             "lcd": dict(kraken_cfg.get("lcd") or {}),
             "display": dict(kraken_cfg.get("display") or {}),
         },
+        # Contrôleur ARGB CODI6 : la référence persistée est la section
+        # complète (6 canaux, longueurs, effets). Aucun readback fiable
+        # côté MCU — c'est donc la seule connaissance de l'état de repos.
+        "codi6": normalize_codi6(config.get("codi6")),
     }
 
 
@@ -165,6 +178,51 @@ def _restore_kraken_hardware(lcd: dict, display: dict) -> None:
             kraken_stop_display()
     except Exception as e:
         print(f"⚠ Restauration Kraken (matériel) partielle : {e}")
+
+
+def _codi6_resume_worker() -> None:
+    """Thread de reprise CODI6 : connexion série + poussée de l'état.
+
+    Bloquant par nature (détection USB + PING/PONG jusqu'à 5 s) : il tourne
+    donc HORS de la boucle asyncio et HORS du corps du lifespan.
+    """
+    try:
+        result = codi6_connect()
+    except Exception as e:  # pragma: no cover - codi6_connect ne lève pas
+        print(f"⚠ Connexion CODI6 impossible : {e}")
+        return
+    if result.get("ok"):
+        print(f"▶ CODI6 connecté sur {result.get('port')} "
+              f"(firmware {result.get('firmware')})")
+    else:
+        print(f"ℹ CODI6 non connecté : {result.get('error')}")
+
+
+def _start_codi6_resume() -> None:
+    """Reprise CODI6 au démarrage — JAMAIS bloquante.
+
+    Deux temps :
+      1. alignement de l'état MÉMOIRE sur la référence (aucun I/O, donc
+         immédiat : ``GET /api/codi6/settings`` est juste dès l'ouverture) ;
+      2. tentative de connexion (détection + PING/PONG) dans un thread
+         daemon — un CODI6 absent ne retarde pas ``/api/status``.
+    """
+    try:
+        from .config import load as load_config
+        section = load_config().get("codi6")
+    except Exception as e:
+        print(f"⚠ Section CODI6 illisible : {e}")
+        return
+    if not isinstance(section, dict):
+        section = {}
+    try:
+        codi6_update_settings(section=section, push=False)
+    except Exception as e:
+        print(f"⚠ État CODI6 non aligné : {e}")
+    if not section.get("enabled", True):
+        return
+    threading.Thread(target=_codi6_resume_worker, daemon=True,
+                     name="codi6-resume").start()
 
 # ── Gestionnaire WebSocket ────────────────────────────────────
 
@@ -641,8 +699,18 @@ class SMBusManager:
         settings = kraken_get_settings()
         config["kraken"] = {"lcd": settings["lcd"], "display": settings["display"]}
 
+        # CODI6 : l'état « courant » vit en mémoire (ballistix/codi6.py),
+        # la référence persistée le fige ici. `SAVE` écrit aussi l'EEPROM du
+        # MCU (best-effort : sans device, la ligne de commande n'est pas
+        # envoyée et l'échec est ignoré).
+        config["codi6"] = codi6_get_settings()
+
         save_config(config)
         kraken_commit_file_changes()
+        try:
+            codi6_save_eeprom()
+        except Exception as e:  # pragma: no cover - _send ne lève jamais
+            print(f"⚠ EEPROM CODI6 non sauvegardée : {e}")
         return _reference_payload(config)
 
     def restore_reference(self) -> dict:
@@ -718,6 +786,15 @@ class SMBusManager:
 
         # 6. Fichiers : les sauvegardes/corbeille reviennent en place
         kraken_restore_file_changes()
+
+        # 7. CODI6 : ré-application de la référence au boîtier, en tâche de
+        #    fond (aucun readback côté MCU, l'état mémoire est déjà aligné
+        #    par codi6_apply_state). Non bloquant : un restore ne doit pas
+        #    attendre un device absent.
+        try:
+            codi6_apply_state(ref.get("codi6") or {}, non_blocking=True)
+        except Exception as e:  # pragma: no cover - jamais attendu
+            print(f"⚠ Restauration CODI6 partielle : {e}")
 
         return ref
 
@@ -1085,15 +1162,26 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"⚠ Purge des vignettes impossible : {e}")
 
+    # Reprise CODI6 : dans un THREAD, jamais dans le corps du lifespan.
+    # La connexion série (détection USB + PING/PONG jusqu'à 5 s) ne doit
+    # pas retarder le démarrage du serveur — contrainte CI : /api/status
+    # doit répondre en ≤ 15 s SANS aucun matériel.
+    _start_codi6_resume()
+
     yield
     # Cleanup à l'arrêt : stoppe la boucle d'affichage Kraken (thread daemon
-    # qui pousse des images USB) puis ferme les bus SMBus. La config n'est
-    # PAS modifiée : le mode actif reste persisté pour la reprise au boot.
+    # qui pousse des images USB), ferme le port série CODI6 puis les bus
+    # SMBus. La config n'est PAS modifiée : le mode actif reste persisté
+    # pour la reprise au boot.
     print("🧹 Arrêt de l'affichage Kraken...")
     try:
         kraken_stop_display()
     except Exception as e:
         print(f"⚠ Arrêt de l'affichage Kraken impossible : {e}")
+    try:
+        codi6_close()
+    except Exception as e:
+        print(f"⚠ Fermeture du port CODI6 impossible : {e}")
     print("🧹 Fermeture des bus SMBus...")
     smbus.cleanup()
 
@@ -1789,6 +1877,108 @@ async def kraken_monitor_preview_image():
     if not path.is_file():
         raise HTTPException(404, "Aucun aperçu généré — cliquez sur 👁 d'abord")
     return FileResponse(str(path), media_type="image/png")
+
+
+# ═══════════════════════════════════════════════════════════════
+# Routes CODI6 (contrôleur ARGB Gelid CODI6 — Arduino UNO CH340)
+# ═══════════════════════════════════════════════════════════════
+
+@app.get("/api/codi6/status")
+async def codi6_status_endpoint():
+    """Statut du CODI6 : pyserial, détection, lien, firmware, canaux.
+
+    ``connected`` n'est vrai que si une commande a été **acquittée**
+    récemment : le MCU ne fait aucun readback fiable, on ne prétend donc
+    jamais être connecté sans preuve. ``probe=True`` relance un ``PING``
+    quand le lien est ouvert mais périmé (borné par ``ACK_TIMEOUT``, hors
+    de la boucle asyncio).
+    """
+    return await asyncio.to_thread(codi6_status, True)
+
+
+@app.get("/api/codi6/settings")
+async def codi6_settings_endpoint():
+    """État mémoire CODI6 (6 canaux : longueurs, effets, fps).
+
+    Aucun I/O : c'est l'état « courant », aligné sur la référence au
+    démarrage et à chaque POST.
+    """
+    return codi6_get_settings()
+
+
+@app.post("/api/codi6/apply")
+async def codi6_apply_endpoint(body: dict = {}):
+    """Applique en TEMPS RÉEL un patch de réglages (aucun fichier écrit).
+
+    Body (toutes les clés sont optionnelles) :
+        {"channels": [{"id": 1, "effect": {"mode": "chase"}}],
+         "device": {"fps": 25},
+         "fps": 25}
+
+    Les canaux sont fusionnés par ``id`` (un patch partiel ne perd rien) et
+    seules les lignes dont la valeur DIFFÈRE de l'état mémoire sont envoyées
+    au boîtier. La persistance reste POST /api/save.
+    """
+    body = body or {}
+    device = dict(body.get("device") or {}) if isinstance(body.get("device"), dict) else {}
+    if "fps" in body and "fps" not in device:
+        device["fps"] = body["fps"]
+    channels = body.get("channels")
+    result = await asyncio.to_thread(
+        codi6_update_settings,
+        channels=channels if isinstance(channels, list) else None,
+        device=device or None,
+        push=True,
+    )
+    return {"status": "ok", **result}
+
+
+@app.post("/api/codi6/channels")
+async def codi6_channels_endpoint(body: dict = {}):
+    """Règle la géométrie des canaux : longueurs de LED, câblage, broches.
+
+    Body : {"channels": [{"id": 4, "leds": 18, "wired": true,
+    "pin": 9, "label": "Façade"}]}
+
+    Les 6 canaux sont pilotables (le firmware gère les canaux 1..4 sur D6/D5/
+    D3/D9 et les canaux 5 et 6 sur D10/D11, libres par défaut). Les longueurs
+    sont bornées par la borne d'un canal (90) PUIS par le **quota total
+    partagé** (192) : au-delà, les derniers canaux sont tronqués (voir
+    ``config.apply_led_quota``).
+    """
+    body = body or {}
+    channels = body.get("channels")
+    if not isinstance(channels, list):
+        raise HTTPException(400, "Champ 'channels' (liste) requis")
+    result = await asyncio.to_thread(
+        codi6_update_settings, channels, None, None, True)
+    return {"status": "ok", **result}
+
+
+@app.get("/api/codi6/firmware/info")
+async def codi6_firmware_info_endpoint():
+    """Métadonnées du firmware (version, sha256, RAM/flash, avrdude présent)."""
+    return await asyncio.to_thread(codi6_firmware_info)
+
+
+@app.post("/api/codi6/firmware/flash")
+async def codi6_firmware_flash_endpoint(body: dict = None):
+    """Flash du firmware depuis l'UI — squelette (répond 501 en vague 1).
+
+    Le jour où il est implémenté : fermeture du port (exclusif), ``avrdude``,
+    réouverture puis ré-application de l'état mémoire.
+    """
+    body = body or {}
+    port = body.get("port") if isinstance(body.get("port"), str) else None
+    result = await asyncio.to_thread(codi6_flash, port)
+    if not result.get("ok"):
+        raise HTTPException(501, detail={
+            "message": result.get("error"),
+            "implemented": bool(result.get("implemented")),
+            "avrdude": result.get("avrdude"),
+            "firmware": result.get("firmware"),
+        })
+    return result
 
 
 # ═══════════════════════════════════════════════════════════════

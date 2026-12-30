@@ -1,0 +1,557 @@
+// codi6.ino — firmware du contrôleur ARGB Gelid CODI6 (Arduino UNO / CH340).
+//
+// Matériel : ATmega328P @ 16 MHz, 32 Ko flash, 2 Ko SRAM, 1 Ko EEPROM.
+// Connecteurs WS2812B (ordre GRB) : canaux 1..4 sur D6, D5, D3, D9
+// (ventilo 1, ventilo 2, ventilo 3, façade Lian Li Lancool II) ; les
+// canaux 5 et 6 sont réservés sur D10 et D11 (libres, non câblés par
+// défaut) pour ne pas bloquer leur usage futur.
+//
+// MODÈLE MÉMOIRE : QUOTA DE LED TOTAL PARTAGÉ (voir state.h)
+// Un seul tampon `leds[MAX_TOTAL_LEDS]` ; chaque canal possède une tranche
+// DYNAMIQUE dont l'offset est la somme des `leds` des canaux précédents.
+// Un canal qui déclare 18 LEDs n'en consomme que 18.
+//
+// Principe : le MCU rend les effets LUI-MÊME. Le daemon (ballistix/codi6.py)
+// n'envoie que des paramètres (mode, couleurs, vitesse, luminosité, longueur
+// de bande) — jamais de pixels. Le boîtier continue donc d'animer quand le
+// daemon est arrêté (c'est le principe), et le lien série reste calme.
+//
+// Protocole : ASCII, 115200 8N1, une commande par ligne terminée par '\n',
+// 95 caractères maximum, insensible à la casse. Voir README.md.
+//
+// Tailles paramétrables :
+//     -DMAX_CHANNELS=6 -DMAX_TOTAL_LEDS=192 -DMAX_LEDS_PER_CHANNEL=90
+
+#include <FastLED.h>
+
+#include "state.h"
+#include "effects.h"
+
+// ── Tampon de LEDs : UN SEUL, dimensionné par le quota total ───────
+// 192 × 3 octets = 576 o de SRAM. Les tranches des canaux sont des vues
+// de ce tampon (offset dynamique) — plus de tranches fixes de 48.
+static CRGB leds[MAX_TOTAL_LEDS];
+
+// ── Rendu par canal ────────────────────────────────────────────────
+// FastLED 3.x : CLEDController::show(const CRGB*, int nLeds, uint8_t)
+// n'allume QUE les n LEDs de la tranche du canal (les autres canaux ne
+// sont pas réémis : on économise ~30 µs/LED d'interruptions coupées).
+// Si cette surcharge n'existe pas dans la version installée, compiler avec
+// -DCODI6_USE_GLOBAL_SHOW=1 : repli sur FastLED.show() (chaque contrôleur
+// garde sa propre tranche — pointeur + longueur — donc le rendu reste
+// correct).
+#ifndef CODI6_USE_GLOBAL_SHOW
+#define CODI6_USE_GLOBAL_SHOW 0
+#endif
+
+// Mise à jour À CHAUD des tranches : CLEDController::setLeds(CRGB*, int)
+// réassigne le pointeur ET le nombre de LEDs d'un contrôleur. C'est la
+// seule façon propre de changer une longueur sans ré-enregistrer un
+// contrôleur (addLeds ne se retire pas : rappeler addLeds créerait un
+// doublon). Si votre version de FastLED n'expose pas setLeds : compiler
+// avec -DCODI6_USE_SETLEDS=0 → la longueur enregistrée au démarrage est
+// FIGÉE : `CH n LEDS` répond `ERR BAD_VALUE` dès qu'il demande une autre
+// longueur (il faut `SAVE` puis redémarrer le MCU — ouvrir le port série
+// pulse DTR). Aucune incohérence de rendu dans les deux cas.
+#ifndef CODI6_USE_SETLEDS
+#define CODI6_USE_SETLEDS 1
+#endif
+
+static uint8_t fxDirty[MAX_CHANNELS];   // canal à réémettre même éteint
+
+// Tranches courantes (offset de chaque canal dans le tampon partagé).
+static uint16_t slices[MAX_CHANNELS];
+
+void refreshSlices() {
+  stateComputeOffsets(slices);
+}
+
+// Offset courant d'un canal (tranche dynamique).
+uint16_t stateOffsetOf(uint8_t c) {
+  uint16_t offsets[MAX_CHANNELS];
+  stateComputeOffsets(offsets);
+  return offsets[c];
+}
+
+// Réassigne pointeur + longueur de chaque contrôleur (changement de
+// longueur à chaud). Sans setLeds, on ne touche à rien : les contrôleurs
+// gardent la tranche enregistrée au démarrage.
+void syncControllers() {
+  refreshSlices();
+#if CODI6_USE_SETLEDS
+  for (uint8_t c = 0; c < MAX_CHANNELS; c++) {
+    FastLED[c].setLeds(leds + slices[c], (int)channels[c].leds);
+  }
+#endif
+}
+
+void showChannel(uint8_t c) {
+  const uint8_t n = channels[c].leds;
+  if (n == 0) {
+    return;
+  }
+#if CODI6_USE_GLOBAL_SHOW
+  (void)c;
+  FastLED.show();
+#else
+  FastLED[c].show(leds + slices[c], n);
+#endif
+}
+
+// Rend et pousse les canaux utiles.
+void renderAndShow() {
+  refreshSlices();
+  for (uint8_t c = 0; c < MAX_CHANNELS; c++) {
+    const uint8_t n = channels[c].leds;
+    if (n == 0) {
+      continue;
+    }
+    const bool animated = (channels[c].mode != MODE_OFF);
+    if (!animated && !fxDirty[c]) {
+      continue;  // éteint et déjà poussé : rien à réémettre
+    }
+    effectRender(c, leds + slices[c], slices[c], n);
+    showChannel(c);
+    fxDirty[c] = 0;
+  }
+}
+
+// ── Buffer de ligne (96 o : 95 caractères + le zéro terminal) ──────
+#define CODI6_LINE_BUF 96
+static char lineBuf[CODI6_LINE_BUF];
+static uint8_t lineLen = 0;
+static bool lineOverlong = false;
+static uint32_t lastFrame = 0;
+
+// ── Utilitaires d'analyse ──────────────────────────────────────────
+
+// Majuscules en place (le protocole est insensible à la casse).
+void toUpperInPlace(char *s) {
+  while (*s) {
+    if (*s >= 'a' && *s <= 'z') {
+      *s = (char)(*s - 32);
+    }
+    s++;
+  }
+}
+
+// Découpe sur les espaces. Retourne le nombre de jetons trouvés.
+uint8_t tokenize(char *s, char **toks, uint8_t maxTok) {
+  uint8_t n = 0;
+  char *p = s;
+  while (*p && n < maxTok) {
+    while (*p == ' ' || *p == '\t') {
+      p++;
+    }
+    if (!*p) {
+      break;
+    }
+    toks[n++] = p;
+    while (*p && *p != ' ' && *p != '\t') {
+      p++;
+    }
+    if (*p) {
+      *p = '\0';
+      p++;
+    }
+  }
+  return n;
+}
+
+// Entier décimal non signé (aucun signe, aucun chiffre non numérique).
+bool parseUint(const char *s, uint16_t *out) {
+  if (s == NULL || *s == '\0') {
+    return false;
+  }
+  uint16_t v = 0;
+  while (*s) {
+    if (*s < '0' || *s > '9') {
+      return false;
+    }
+    v = (uint16_t)(v * 10 + (uint8_t)(*s - '0'));
+    if (v > 1000) {
+      return false;  // aucune valeur du protocole ne dépasse 255
+    }
+    s++;
+  }
+  *out = v;
+  return true;
+}
+
+// "r,g,b" → trois octets. La chaîne est tronquée en place (pas de copie).
+bool parseColor(char *s, uint8_t *rgb) {
+  uint16_t r, g, b;
+  char *c1 = strchr(s, ',');
+  if (c1 == NULL) {
+    return false;
+  }
+  *c1 = '\0';
+  char *c2 = strchr(c1 + 1, ',');
+  if (c2 == NULL) {
+    return false;
+  }
+  *c2 = '\0';
+  if (!parseUint(s, &r) || !parseUint(c1 + 1, &g) || !parseUint(c2 + 1, &b)) {
+    return false;
+  }
+  if (r > 255 || g > 255 || b > 255) {
+    return false;
+  }
+  rgb[0] = (uint8_t)r;
+  rgb[1] = (uint8_t)g;
+  rgb[2] = (uint8_t)b;
+  return true;
+}
+
+// Mode : identifiant numérique 0..5 ou nom (OFF/STATIC/RAINBOW/BREATHE/
+// CHASE/FIRE), en majuscules.
+bool parseMode(const char *s, uint8_t *out) {
+  uint16_t v;
+  if (parseUint(s, &v)) {
+    if (v <= MODE_FIRE) {
+      *out = (uint8_t)v;
+      return true;
+    }
+    return false;
+  }
+  if (strcmp(s, "OFF") == 0)     { *out = MODE_OFF;     return true; }
+  if (strcmp(s, "STATIC") == 0)  { *out = MODE_STATIC;  return true; }
+  if (strcmp(s, "RAINBOW") == 0) { *out = MODE_RAINBOW; return true; }
+  if (strcmp(s, "BREATHE") == 0) { *out = MODE_BREATHE; return true; }
+  if (strcmp(s, "CHASE") == 0)   { *out = MODE_CHASE;   return true; }
+  if (strcmp(s, "FIRE") == 0)    { *out = MODE_FIRE;    return true; }
+  return false;
+}
+
+// Nom du mode pour la réponse STATE (chaînes en flash via F()).
+void printModeName(uint8_t mode) {
+  switch (mode) {
+    case MODE_STATIC:  Serial.print(F("static"));  break;
+    case MODE_RAINBOW: Serial.print(F("rainbow")); break;
+    case MODE_BREATHE: Serial.print(F("breathe")); break;
+    case MODE_CHASE:   Serial.print(F("chase"));   break;
+    case MODE_FIRE:    Serial.print(F("fire"));    break;
+    case MODE_OFF:
+    default:           Serial.print(F("off"));     break;
+  }
+}
+
+// ── Réponses ───────────────────────────────────────────────────────
+
+// STATE 1:18,fire,255,80,0,50,60;2:...;FPS=25
+//        id:leds,mode,r,g,b,speed,brightness
+void emitState() {
+  Serial.print(F("STATE "));
+  for (uint8_t c = 0; c < MAX_CHANNELS; c++) {
+    Serial.print((int)c + 1);
+    Serial.print(':');
+    Serial.print((int)channels[c].leds);
+    Serial.print(',');
+    printModeName(channels[c].mode);
+    Serial.print(',');
+    Serial.print((int)channels[c].color[0]);
+    Serial.print(',');
+    Serial.print((int)channels[c].color[1]);
+    Serial.print(',');
+    Serial.print((int)channels[c].color[2]);
+    Serial.print(',');
+    Serial.print((int)channels[c].speed);
+    Serial.print(',');
+    Serial.print((int)channels[c].brightness);
+    Serial.print(';');
+  }
+  Serial.print(F("FPS="));
+  Serial.println((int)globalFps);
+}
+
+// ── Traitement d'une ligne complète ────────────────────────────────
+// Répond AVANT de retourner ; aucune allocation ; aucune attente.
+void handle_line(char *line) {
+  toUpperInPlace(line);
+
+  char *tok[6];
+  uint8_t ntok = tokenize(line, tok, 6);
+  if (ntok == 0) {
+    return;  // ligne vide (séparateurs en trop) : silence
+  }
+
+  const char *cmd = tok[0];
+
+  // ── Commandes sans argument ──────────────────────────────────────
+  if (strcmp(cmd, "PING") == 0 && ntok == 1) {
+    Serial.println(F("PONG 1"));
+    return;
+  }
+  if (strcmp(cmd, "VERSION") == 0 && ntok == 1) {
+    Serial.println(F("VERSION " CODI6_FIRMWARE_VERSION));
+    return;
+  }
+  if (strcmp(cmd, "STATE") == 0 && ntok == 1) {
+    emitState();
+    return;
+  }
+  if (strcmp(cmd, "APPLY") == 0 && ntok == 1) {
+    // « Figer » : idempotent, les réglages sont déjà appliqués en RAM.
+    Serial.println(F("OK APPLY"));
+    return;
+  }
+  if (strcmp(cmd, "SAVE") == 0 && ntok == 1) {
+    if (stateSaveEeprom()) {
+      Serial.println(F("OK SAVE"));
+    } else {
+      // CRC relu ≠ CRC calculé : écriture EEPROM non confirmée.
+      Serial.println(F("ERR BAD_VALUE"));
+    }
+    return;
+  }
+
+  // ── GLOBAL FPS <n> ───────────────────────────────────────────────
+  if (strcmp(cmd, "GLOBAL") == 0) {
+    uint16_t fps;
+    if (ntok == 3 && strcmp(tok[1], "FPS") == 0 && parseUint(tok[2], &fps)
+        && fps >= CODI6_FPS_MIN && fps <= CODI6_FPS_MAX) {
+      globalFps = (uint8_t)fps;
+      Serial.print(F("OK GLOBAL FPS "));
+      Serial.println((int)globalFps);
+    } else {
+      Serial.println(F("ERR BAD_VALUE"));
+    }
+    return;
+  }
+
+  // ── CH <1..MAX_CHANNELS> … ───────────────────────────────────────
+  if (strcmp(cmd, "CH") == 0) {
+    uint16_t ch;
+    if (ntok < 3 || !parseUint(tok[1], &ch)) {
+      Serial.println(F("ERR BAD_CH"));
+      return;
+    }
+    if (ch < 1 || ch > MAX_CHANNELS) {
+      Serial.println(F("ERR BAD_CH"));
+      return;
+    }
+    const uint8_t c = (uint8_t)(ch - 1);
+    const char *field = tok[2];
+
+    if (strcmp(field, "LEDS") == 0) {
+      uint16_t v;
+      if (ntok != 4 || !parseUint(tok[3], &v) || v > MAX_LEDS_PER_CHANNEL) {
+        Serial.println(F("ERR BAD_VALUE"));
+        return;
+      }
+      // QUOTA TOTAL : la somme des canaux ne doit pas dépasser
+      // MAX_TOTAL_LEDS. Refus SANS toucher à l'état (aucune corruption).
+      if (stateWouldOverflow(c, v)) {
+        Serial.println(F("ERR BAD_VALUE"));
+        return;
+      }
+#if !CODI6_USE_SETLEDS
+      // Sans setLeds, la longueur enregistrée au boot ne peut pas changer.
+      if ((uint8_t)v != channels[c].leds) {
+        Serial.println(F("ERR BAD_VALUE"));
+        return;
+      }
+#endif
+      channels[c].leds = (uint8_t)v;
+      fxDirty[c] = 1;
+      effectsResetSlice(stateOffsetOf(c), (uint8_t)v);
+      syncControllers();   // réassigne pointeur + longueur du contrôleur
+      Serial.print(F("OK CH "));
+      Serial.print((int)(c + 1));
+      Serial.print(F(" LEDS "));
+      Serial.println((int)channels[c].leds);
+      return;
+    }
+
+    if (strcmp(field, "MODE") == 0) {
+      uint8_t m;
+      if (ntok != 4 || !parseMode(tok[3], &m)) {
+        Serial.println(F("ERR BAD_VALUE"));
+        return;
+      }
+      channels[c].mode = m;
+      fxDirty[c] = 1;
+      if (m == MODE_FIRE) {
+        // le feu repart d'un champ de chaleur vierge (sa tranche seule)
+        effectsResetSlice(stateOffsetOf(c), channels[c].leds);
+      }
+      Serial.print(F("OK CH "));
+      Serial.print((int)(c + 1));
+      Serial.print(F(" MODE "));
+      Serial.println((int)channels[c].mode);
+      return;
+    }
+
+    if (strcmp(field, "COLOR") == 0) {
+      if (ntok != 4 || !parseColor(tok[3], channels[c].color)) {
+        Serial.println(F("ERR BAD_VALUE"));
+        return;
+      }
+      fxDirty[c] = 1;
+      Serial.print(F("OK CH "));
+      Serial.print((int)(c + 1));
+      Serial.println(F(" COLOR"));
+      return;
+    }
+
+    if (strcmp(field, "COLOR2") == 0) {
+      if (ntok != 4 || !parseColor(tok[3], channels[c].color2)) {
+        Serial.println(F("ERR BAD_VALUE"));
+        return;
+      }
+      fxDirty[c] = 1;
+      Serial.print(F("OK CH "));
+      Serial.print((int)(c + 1));
+      Serial.println(F(" COLOR2"));
+      return;
+    }
+
+    if (strcmp(field, "SPEED") == 0) {
+      uint16_t v;
+      if (ntok != 4 || !parseUint(tok[3], &v) || v > 100) {
+        Serial.println(F("ERR BAD_VALUE"));
+        return;
+      }
+      channels[c].speed = (uint8_t)v;
+      fxDirty[c] = 1;
+      Serial.print(F("OK CH "));
+      Serial.print((int)(c + 1));
+      Serial.print(F(" SPEED "));
+      Serial.println((int)channels[c].speed);
+      return;
+    }
+
+    if (strcmp(field, "BRIGHT") == 0) {
+      uint16_t v;
+      if (ntok != 4 || !parseUint(tok[3], &v) || v > 100) {
+        Serial.println(F("ERR BAD_VALUE"));
+        return;
+      }
+      channels[c].brightness = (uint8_t)v;
+      fxDirty[c] = 1;
+      Serial.print(F("OK CH "));
+      Serial.print((int)(c + 1));
+      Serial.print(F(" BRIGHT "));
+      Serial.println((int)channels[c].brightness);
+      return;
+    }
+
+    if (strcmp(field, "DIR") == 0) {
+      if (ntok != 4) {
+        Serial.println(F("ERR BAD_VALUE"));
+        return;
+      }
+      if (strcmp(tok[3], "FWD") == 0) {
+        channels[c].direction = DIR_FWD;
+      } else if (strcmp(tok[3], "REV") == 0) {
+        channels[c].direction = DIR_REV;
+      } else {
+        Serial.println(F("ERR BAD_VALUE"));
+        return;
+      }
+      fxDirty[c] = 1;
+      Serial.print(F("OK CH "));
+      Serial.print((int)(c + 1));
+      Serial.print(F(" DIR "));
+      Serial.println(channels[c].direction == DIR_REV ? F("rev") : F("fwd"));
+      return;
+    }
+
+    Serial.println(F("ERR UNKNOWN_CMD"));
+    return;
+  }
+
+  Serial.println(F("ERR UNKNOWN_CMD"));
+}
+
+// ── Lecture non bloquante du port série ────────────────────────────
+void readSerial() {
+  while (Serial.available() > 0) {
+    int ch = Serial.read();
+    if (ch < 0) {
+      break;
+    }
+    if (ch == '\n' || ch == '\r') {
+      if (lineOverlong) {
+        Serial.println(F("ERR TOO_LONG"));
+      } else if (lineLen > 0) {
+        lineBuf[lineLen] = '\0';
+        handle_line(lineBuf);
+      }
+      lineLen = 0;
+      lineOverlong = false;
+      continue;
+    }
+    if (lineLen < CODI6_LINE_BUF - 1) {
+      lineBuf[lineLen++] = (char)ch;
+    } else {
+      lineOverlong = true;  // on jette jusqu'au prochain '\n'
+    }
+  }
+}
+
+// ── setup ──────────────────────────────────────────────────────────
+void setup() {
+  Serial.begin(115200);
+  // Le daemon cherche ce marqueur pour savoir que le MCU vient de démarrer.
+  Serial.println(F("BOOT " CODI6_FIRMWARE_VERSION));
+
+  // État : EEPROM si magie + version + CRC valides, sinon TOUS ÉTEINTS
+  // (on n'affiche jamais un effet que l'utilisateur n'a pas demandé), puis
+  // les tranches dynamiques sont calculées.
+  stateDefaults();
+  stateLoadEeprom();
+  refreshSlices();
+
+  // 6 contrôleurs WS2812B, un par canal. La PIN est une constante de
+  // compilation (paramètre de template) ; l'OFFSET et le COUNT sont des
+  // entiers d'EXÉCUTION : `addLeds(leds, offset, count)` = « ce contrôleur
+  // pilote les `count` LEDs qui commencent à `leds + offset` ». (Dans le
+  // sketch d'origine, (18,36) puis (36,54)… étaient faux : le 2ᵉ argument
+  // est un compte, pas un index de fin, et le 3ᵉ l'emporte quand il est
+  // non nul.)
+  //
+  // Un canal à 0 LED est tout de même enregistré (count 0) pour que
+  // `FastLED[c]` reste l'index du canal `c` ; `setLeds()` lui donnera sa
+  // tranche s'il est activé plus tard.
+  FastLED.addLeds<WS2812B, CODI6_PIN_CH1, GRB>(leds, channels[0].leds ? slices[0] : 0, (int)channels[0].leds);
+  FastLED.addLeds<WS2812B, CODI6_PIN_CH2, GRB>(leds, channels[1].leds ? slices[1] : 0, (int)channels[1].leds);
+  FastLED.addLeds<WS2812B, CODI6_PIN_CH3, GRB>(leds, channels[2].leds ? slices[2] : 0, (int)channels[2].leds);
+  FastLED.addLeds<WS2812B, CODI6_PIN_CH4, GRB>(leds, channels[3].leds ? slices[3] : 0, (int)channels[3].leds);
+  FastLED.addLeds<WS2812B, CODI6_PIN_CH5, GRB>(leds, channels[4].leds ? slices[4] : 0, (int)channels[4].leds);
+  FastLED.addLeds<WS2812B, CODI6_PIN_CH6, GRB>(leds, channels[5].leds ? slices[5] : 0, (int)channels[5].leds);
+
+  // La luminosité est appliquée PAR CANAL dans effects.h : le contrôleur
+  // global reste à 255.
+  FastLED.setBrightness(255);
+  FastLED.clear(true);
+
+  effectsResetAll();
+  for (uint8_t c = 0; c < MAX_CHANNELS; c++) {
+    fxDirty[c] = 1;
+  }
+  lastFrame = millis();
+}
+
+// ── loop ───────────────────────────────────────────────────────────
+void loop() {
+  readSerial();
+
+  // Fiabilité du lien : FastLED coupe les interruptions ~30 µs par LED
+  // (~1,3 ms pour 44 LEDs). À 115200 bauds (87 µs/octet) on perdrait des
+  // octets si le rendu tombait pendant une rafale. Règle : tant qu'un
+  // octet est disponible ou qu'une ligne est en cours d'accumulation, on
+  // saute le rendu de cette itération — les octets arrivent donc toujours
+  // pendant une fenêtre calme.
+  if (Serial.available() > 0 || lineLen > 0) {
+    return;
+  }
+
+  const uint32_t now = millis();
+  const uint16_t interval = (uint16_t)(1000UL / (uint32_t)globalFps);
+  if ((uint32_t)(now - lastFrame) < interval) {
+    return;
+  }
+  lastFrame = now;
+  renderAndShow();
+}

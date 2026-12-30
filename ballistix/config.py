@@ -86,11 +86,80 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "interval": 10.0,      # secondes entre deux mises à jour (ou "asap")
         },
     },
+    # ── Contrôleur ARGB Gelid CODI6 (Arduino UNO CH340) ──────────
+    # 6 canaux : 4 câblés (broches Arduino 6, 5, 3, 9 = ventilo 1, 2, 3 et
+    # façade Lian Li Lancool II) + 2 connecteurs libres (broches 10, 11 du
+    # firmware), ``wired: false`` et prêts à être activés.
+    #
+    # MODÈLE MÉMOIRE : QUOTA DE LED TOTAL PARTAGÉ. Il n'y a PAS 48 LEDs
+    # réservées par canal : les canaux se partagent ``max_total_leds``
+    # (192 par défaut, ``leds[MAX_TOTAL_LEDS]`` du firmware) et chacun
+    # possède une tranche DYNAMIQUE (offset = somme des leds précédentes).
+    # ``max_leds_per_channel`` (90) est la borne matérielle d'UN canal.
+    #
+    # Comme pour le Kraken, le matériel ne fait AUCUN readback fiable :
+    # cette section est la seule connaissance de l'état de repos, et
+    # l'état « courant » vit en mémoire dans ballistix/codi6.py.
+    "codi6": {
+        "enabled": True,
+        "port": None,          # None = détection auto (VID:PID 1a86:7523)
+        "baudrate": 115200,
+        "device": {
+            "max_channels": 6,
+            "max_total_leds": 192,          # quota de LED partagé
+            "max_leds_per_channel": 90,     # borne matérielle d'un canal
+            "fps": 25,
+        },
+        "channels": [
+            {"id": 1, "label": "Ventilo 1", "pin": 6, "wired": True,
+             "leds": 18,
+             "effect": {"mode": "fire", "color": [255, 80, 0],
+                        "color2": [255, 0, 0], "speed": 50,
+                        "brightness": 60, "direction": "fwd"}},
+            {"id": 2, "label": "Ventilo 2", "pin": 5, "wired": True,
+             "leds": 18,
+             "effect": {"mode": "fire", "color": [255, 80, 0],
+                        "color2": [255, 0, 0], "speed": 50,
+                        "brightness": 60, "direction": "fwd"}},
+            {"id": 3, "label": "Ventilo 3", "pin": 3, "wired": True,
+             "leds": 18,
+             "effect": {"mode": "fire", "color": [255, 80, 0],
+                        "color2": [255, 0, 0], "speed": 50,
+                        "brightness": 60, "direction": "fwd"}},
+            {"id": 4, "label": "Façade Lian Li Lancool II", "pin": 9,
+             "wired": True, "leds": 18,
+             "effect": {"mode": "fire", "color": [255, 80, 0],
+                        "color2": [255, 0, 0], "speed": 50,
+                        "brightness": 60, "direction": "fwd"}},
+            {"id": 5, "label": "Connecteur 5 (non câblé)", "pin": None,
+             "wired": False, "leds": 0,
+             "effect": {"mode": "off", "color": [255, 80, 0],
+                        "color2": [255, 0, 0], "speed": 50,
+                        "brightness": 60, "direction": "fwd"}},
+            {"id": 6, "label": "Connecteur 6 (non câblé)", "pin": None,
+             "wired": False, "leds": 0,
+             "effect": {"mode": "off", "color": [255, 80, 0],
+                        "color2": [255, 0, 0], "speed": 50,
+                        "brightness": 60, "direction": "fwd"}},
+        ],
+    },
     "ui": {
         "orientation": "vertical",
         "theme": "dark",
     },
 }
+
+# ── Constantes CODI6 (miroir du firmware, firmware/codi6/state.h) ──
+CODI6_CHANNELS_TOTAL = 6            # canaux pilotables (ids 1..6)
+CODI6_CHANNELS_BOARD = 6            # canaux RÉELLEMENT pilotés par le MCU
+CODI6_MAX_TOTAL_LEDS = 192          # MAX_TOTAL_LEDS : quota de LED partagé
+CODI6_MAX_LEDS_PER_CHANNEL = 90     # MAX_LEDS_PER_CHANNEL : borne d'un canal
+CODI6_EFFECT_MODES = ("off", "static", "rainbow", "breathe", "chase", "fire")
+CODI6_DIRECTIONS = ("fwd", "rev")
+CODI6_FPS_RANGE = (1, 60)
+CODI6_BAUDRATE_DEFAULT = 115200
+CODI6_LABEL_MAX = 48
+
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -156,6 +225,10 @@ def load() -> dict:
     # Valider/borner la section lumière (défauts sains si absente/corrompue).
     merged["lighting"] = normalize_lighting(merged.get("lighting"))
 
+    # Valider/borner la section CODI6 : exactement 6 canaux (ids 1..6),
+    # longueurs bornées, ``wired: false`` ⇒ ``leds = 0``.
+    merged["codi6"] = normalize_codi6(merged.get("codi6"))
+
     # Fuseau horaire de l'horloge LCD : clé absente, vide, "local" ou de type
     # invalide → None = heure locale du processus (comportement historique).
     kraken_merged = merged.get("kraken")
@@ -220,6 +293,234 @@ def normalize_lighting(section: Any) -> dict:
         "framerate": clamp_framerate(src.get("framerate", 30)),
         "refresh": clamp_refresh(src.get("refresh", 20)),
         "params": params,
+    }
+
+
+def sanitize_color(color: Any) -> List[int]:
+    """Couleur ``[R, G, B]`` bornée 0-255 ; forme invalide → noir.
+
+    SOURCE UNIQUE de la validation des couleurs (``server._sanitize_color``
+    et ``normalize_codi6`` s'appuient dessus) : une couleur malformée venue
+    de ``config.json`` ne doit jamais lever — elle devient ``[0, 0, 0]``.
+    """
+    try:
+        if not isinstance(color, (list, tuple)) or len(color) < 3:
+            return [0, 0, 0]
+        return [max(0, min(255, int(color[0]))),
+                max(0, min(255, int(color[1]))),
+                max(0, min(255, int(color[2])))]
+    except (TypeError, ValueError):
+        return [0, 0, 0]
+
+
+def compute_offsets(leds_list: Any, max_total_leds: Optional[int] = None) -> List[int]:
+    """Offsets des tranches de LED (miroir de ``stateComputeOffsets``).
+
+    Modèle « quota total partagé » : ``offsets[i]`` est la somme des ``leds``
+    des canaux PRÉCÉDENTS — le canal *i* commence donc immédiatement après
+    le dernier LED du canal *i-1*. Un canal qui déclare 18 LEDs n'en consomme
+    que 18 (aucune réservation fixe par canal).
+
+    Le cumul est plafonné à ``max_total_leds`` (quota) : un offset ne peut
+    jamais pointer hors du tampon ``leds[MAX_TOTAL_LEDS]`` du firmware.
+
+    Args:
+        leds_list: liste des nombres de LEDs déclarés, dans l'ordre des canaux.
+        max_total_leds: quota (défaut : ``CODI6_MAX_TOTAL_LEDS``).
+
+    Returns:
+        La liste des offsets, de même longueur que ``leds_list``.
+    """
+    cap = (CODI6_MAX_TOTAL_LEDS if max_total_leds is None
+           else max(0, int(max_total_leds)))
+    offsets: List[int] = []
+    running = 0
+    for value in leds_list:
+        offsets.append(min(running, cap))
+        try:
+            running += max(0, int(value))
+        except (TypeError, ValueError):
+            pass
+    return offsets
+
+
+def apply_led_quota(leds_list: Any,
+                    max_total_leds: Optional[int] = None) -> List[int]:
+    """Applique le quota total : ``min(déclaré, reste)``, canal par canal.
+
+    Règle retenue (déterministe, documentée) : on parcourt les canaux DANS
+    L'ORDRE DE LEUR ID et on alloue à chacun ``min(déclaré, reste)``. Dès
+    que le quota est épuisé, les canaux suivants tombent à 0. Les canaux
+    câblés (ids 1..4) passent donc en premier : le surplus éventuel est
+    toujours pris sur les derniers canaux, jamais sur les premiers.
+
+    Returns:
+        La liste des ``leds`` après troncature.
+    """
+    cap = (CODI6_MAX_TOTAL_LEDS if max_total_leds is None
+           else max(0, int(max_total_leds)))
+    remaining = cap
+    result: List[int] = []
+    for value in leds_list:
+        try:
+            declared = max(0, int(value))
+        except (TypeError, ValueError):
+            declared = 0
+        granted = min(declared, remaining)
+        result.append(granted)
+        remaining -= granted
+    return result
+
+
+def _clamp_int(value: Any, lo: int, hi: int, default: int) -> int:
+    """Entier borné dans ``[lo, hi]`` ; valeur non convertible → ``default``."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, number))
+
+
+def normalize_codi6_effect(section: Any) -> dict:
+    """Valide/borne l'effet d'un canal CODI6 (ne lève jamais)."""
+    src = section if isinstance(section, dict) else {}
+    mode = src.get("mode", "off")
+    if not isinstance(mode, str) or mode not in CODI6_EFFECT_MODES:
+        mode = "off"
+    direction = src.get("direction", "fwd")
+    if not isinstance(direction, str) or direction not in CODI6_DIRECTIONS:
+        direction = "fwd"
+    return {
+        "mode": mode,
+        "color": sanitize_color(src.get("color", [255, 80, 0])),
+        "color2": sanitize_color(src.get("color2", [255, 0, 0])),
+        "speed": _clamp_int(src.get("speed", 50), 0, 100, 50),
+        "brightness": _clamp_int(src.get("brightness", 60), 0, 100, 60),
+        "direction": direction,
+    }
+
+
+def normalize_codi6(section: Any) -> dict:
+    """Valide/borne la section ``codi6`` (miroir de :func:`normalize_lighting`).
+
+    Garantit exactement ``CODI6_CHANNELS_TOTAL`` (6) canaux d'identifiants
+    1..6 — complétés par les défauts, tronqués s'il y en a davantage.
+    Règles :
+
+      - ``leds`` borné ``0..max_leds_per_channel`` (90), PUIS la **somme**
+        des ``leds`` est plafonnée à ``max_total_leds`` (192) : on alloue
+        canal par canal dans l'ordre des ids, ``min(déclaré, reste)``, et
+        les canaux suivants tombent à 0 quand le quota est épuisé (voir
+        :func:`apply_led_quota`) ;
+      - ``wired: false`` ⇒ ``leds = 0`` (et ``pin = None``) ;
+      - ``pin`` : ``None`` ou 2..13 (retombe sur la broche par défaut du
+        canal, ou ``None``, si la valeur reçue est hors bornes) ;
+      - ``mode`` ∈ {"off","static","rainbow","breathe","chase","fire"}
+        sinon ``"off"`` ;
+      - couleurs : triplets 0..255 (:func:`sanitize_color`) ;
+      - ``speed``/``brightness`` : 0..100 ; ``direction`` : ``fwd``/``rev`` ;
+      - ``port`` : ``None`` ou une chaîne commençant par ``/dev/``.
+    """
+    defaults = DEFAULT_CONFIG["codi6"]
+    src = section if isinstance(section, dict) else {}
+
+    # ── device ────────────────────────────────────────────────────
+    dev_src = src.get("device") if isinstance(src.get("device"), dict) else {}
+    fps_lo, fps_hi = CODI6_FPS_RANGE
+    device = {
+        "max_channels": _clamp_int(dev_src.get("max_channels"), 1,
+                                   CODI6_CHANNELS_BOARD, CODI6_CHANNELS_BOARD),
+        # Quota de LED PARTAGÉ (``leds[MAX_TOTAL_LEDS]`` du firmware).
+        "max_total_leds": _clamp_int(dev_src.get("max_total_leds"), 1,
+                                     CODI6_MAX_TOTAL_LEDS,
+                                     CODI6_MAX_TOTAL_LEDS),
+        # Borne matérielle d'UN canal (``MAX_LEDS_PER_CHANNEL``).
+        "max_leds_per_channel": _clamp_int(
+            dev_src.get("max_leds_per_channel"), 1,
+            CODI6_MAX_LEDS_PER_CHANNEL, CODI6_MAX_LEDS_PER_CHANNEL),
+        "fps": _clamp_int(dev_src.get("fps"), fps_lo, fps_hi,
+                          defaults["device"]["fps"]),
+    }
+    max_leds = device["max_leds_per_channel"]
+
+    # ── port ──────────────────────────────────────────────────────
+    port = src.get("port")
+    if not isinstance(port, str) or not port.startswith("/dev/"):
+        port = None
+
+    # ── canaux ────────────────────────────────────────────────────
+    default_channels = {ch["id"]: ch for ch in defaults["channels"]}
+    incoming: Dict[int, dict] = {}
+    raw_channels = src.get("channels")
+    if isinstance(raw_channels, list):
+        for index, entry in enumerate(raw_channels):
+            if not isinstance(entry, dict):
+                continue
+            ch_id = entry.get("id", index + 1)
+            try:
+                ch_id = int(ch_id)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= ch_id <= CODI6_CHANNELS_TOTAL and ch_id not in incoming:
+                incoming[ch_id] = entry
+
+    channels: List[dict] = []
+    for ch_id in range(1, CODI6_CHANNELS_TOTAL + 1):
+        fallback = default_channels[ch_id]
+        entry = incoming.get(ch_id, {})
+
+        wired = entry.get("wired", fallback["wired"])
+        wired = bool(wired)
+
+        led_default = fallback["leds"] if wired else 0
+        leds = _clamp_int(entry.get("leds", led_default), 0, max_leds,
+                          led_default)
+        if not wired:
+            leds = 0
+
+        pin = entry.get("pin", fallback["pin"])
+        if isinstance(pin, bool) or not isinstance(pin, (int, float)):
+            pin = None
+        else:
+            pin = int(pin)
+            if not 2 <= pin <= 13:
+                pin = None
+        if wired and pin is None:
+            pin = fallback["pin"] if fallback["wired"] else None
+        if not wired:
+            pin = None
+
+        label = entry.get("label", fallback["label"])
+        if not isinstance(label, str) or not label.strip():
+            label = fallback["label"]
+        label = label.strip()[:CODI6_LABEL_MAX]
+
+        channels.append({
+            "id": ch_id,
+            "label": label,
+            "pin": pin,
+            "wired": wired,
+            "leds": leds,
+            "effect": normalize_codi6_effect(entry.get("effect",
+                                                       fallback["effect"])),
+        })
+
+    # Quota TOTAL : la somme des ``leds`` ne doit jamais dépasser
+    # ``device.max_total_leds``. On alloue canal par canal dans l'ordre des
+    # ids ; le surplus est pris sur les derniers canaux (les 4 canaux câblés
+    # passent donc avant les connecteurs libres).
+    granted = apply_led_quota([ch["leds"] for ch in channels],
+                              device["max_total_leds"])
+    for channel, value in zip(channels, granted):
+        channel["leds"] = value
+
+    return {
+        "enabled": bool(src.get("enabled", defaults["enabled"])),
+        "port": port,
+        "baudrate": _clamp_int(src.get("baudrate", CODI6_BAUDRATE_DEFAULT),
+                               1200, 1000000, CODI6_BAUDRATE_DEFAULT),
+        "device": device,
+        "channels": channels,
     }
 
 
@@ -398,6 +699,19 @@ def save_kraken(settings: dict) -> None:
     save(config)
 
 
+def save_codi6(settings: dict) -> dict:
+    """Sauvegarde la section ``codi6`` (normalisée) dans config.json.
+
+    Écrit la section complète (pas de fusion partielle) : un canal retiré
+    du payload doit disparaître, et les 6 canaux sont toujours réémis par
+    :func:`normalize_codi6`.
+    """
+    config = load()
+    config["codi6"] = normalize_codi6(settings)
+    save(config)
+    return config["codi6"]
+
+
 def save_ui_prefs(orientation: Optional[str] = None,
                   theme: Optional[str] = None) -> None:
     """Sauvegarde les préférences de l'interface utilisateur.
@@ -433,12 +747,18 @@ __all__ = [
     "save",
     "normalize_lighting",
     "lighting_from_animation",
+    "sanitize_color",
+    "normalize_codi6",
+    "normalize_codi6_effect",
+    "compute_offsets",
+    "apply_led_quota",
     "add_manual_device",
     "remove_manual_device",
     "save_colors",
     "save_brightness",
     "save_stick_order",
     "save_kraken",
+    "save_codi6",
     "save_ui_prefs",
     "get_config_path",
 ]

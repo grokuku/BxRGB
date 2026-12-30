@@ -17,6 +17,11 @@ __pycache__/
 .pytest_cache/
 *.egg-info/
 
+# Environnements virtuels locaux (venv de dev / buildfarm, jamais dans l'image)
+.venv/
+venv/
+env/
+
 # Sorties de tests et journaux
 tests/front/out/
 tests/front/screenshots/

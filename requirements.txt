@@ -13,6 +13,10 @@ psutil>=5.9.0
 pillow>=10.0.0
 liquidctl>=1.14.0
 
+# Contrôleur ARGB Gelid CODI6 (Arduino UNO CH340) — le lien série est
+# optionnel : sans pyserial le daemon démarre et répond « indisponible ».
+pyserial>=3.5
+
 # Note : tkinter est inclus avec la bibliothèque standard Python.
 #        Sur certaines distributions Linux, l'interface graphique
 #        est dans un paquet séparé à installer via le gestionnaire
