@@ -79,13 +79,6 @@ void refreshSlices() {
   stateComputeOffsets(slices);
 }
 
-// Offset courant d'un canal (tranche dynamique).
-uint16_t stateOffsetOf(uint8_t c) {
-  uint16_t offsets[MAX_CHANNELS];
-  stateComputeOffsets(offsets);
-  return offsets[c];
-}
-
 // Réassigne pointeur + longueur de chaque contrôleur (changement de
 // longueur à chaud). Sans setLeds, on ne touche à rien : les contrôleurs
 // gardent la tranche enregistrée au démarrage.
@@ -116,12 +109,13 @@ void showChannel(uint8_t c) {
 // Rend et pousse les canaux utiles.
 void renderAndShow() {
   refreshSlices();
+  effectsTick();
   for (uint8_t c = 0; c < MAX_CHANNELS; c++) {
     const uint8_t n = channels[c].leds;
     if (n == 0) {
       continue;
     }
-    const bool animated = (channels[c].mode != MODE_OFF);
+    const bool animated = (channels[c].anim != ANIM_OFF);
     if (!animated && !fxDirty[c]) {
       continue;  // éteint et déjà poussé : rien à réémettre
     }
@@ -218,43 +212,102 @@ bool parseColor(char *s, uint8_t *rgb) {
   return true;
 }
 
-// Mode : identifiant numérique 0..5 ou nom (OFF/STATIC/RAINBOW/BREATHE/
-// CHASE/FIRE), en majuscules.
+// Mode LEGACY (firmware 1.x) : identifiant numérique 0..5 ou nom
+// (OFF/STATIC/RAINBOW/BREATHE/CHASE/FIRE), en majuscules.
 bool parseMode(const char *s, uint8_t *out) {
   uint16_t v;
   if (parseUint(s, &v)) {
-    if (v <= MODE_FIRE) {
+    if (v <= 5) {
       *out = (uint8_t)v;
       return true;
     }
     return false;
   }
-  if (strcmp(s, "OFF") == 0)     { *out = MODE_OFF;     return true; }
-  if (strcmp(s, "STATIC") == 0)  { *out = MODE_STATIC;  return true; }
-  if (strcmp(s, "RAINBOW") == 0) { *out = MODE_RAINBOW; return true; }
-  if (strcmp(s, "BREATHE") == 0) { *out = MODE_BREATHE; return true; }
-  if (strcmp(s, "CHASE") == 0)   { *out = MODE_CHASE;   return true; }
-  if (strcmp(s, "FIRE") == 0)    { *out = MODE_FIRE;    return true; }
+  if (strcmp(s, "OFF") == 0)     { *out = 0; return true; }
+  if (strcmp(s, "STATIC") == 0)  { *out = 1; return true; }
+  if (strcmp(s, "RAINBOW") == 0) { *out = 2; return true; }
+  if (strcmp(s, "BREATHE") == 0) { *out = 3; return true; }
+  if (strcmp(s, "CHASE") == 0)   { *out = 4; return true; }
+  if (strcmp(s, "FIRE") == 0)    { *out = 5; return true; }
   return false;
 }
 
-// Nom du mode pour la réponse STATE (chaînes en flash via F()).
-void printModeName(uint8_t mode) {
-  switch (mode) {
-    case MODE_STATIC:  Serial.print(F("static"));  break;
-    case MODE_RAINBOW: Serial.print(F("rainbow")); break;
-    case MODE_BREATHE: Serial.print(F("breathe")); break;
-    case MODE_CHASE:   Serial.print(F("chase"));   break;
-    case MODE_FIRE:    Serial.print(F("fire"));    break;
-    case MODE_OFF:
-    default:           Serial.print(F("off"));     break;
+// Animation : identifiant 0..4 ou nom, en majuscules.
+bool parseAnim(const char *s, uint8_t *out) {
+  uint16_t v;
+  if (parseUint(s, &v)) {
+    if (v <= ANIM_SCROLL) {
+      *out = (uint8_t)v;
+      return true;
+    }
+    return false;
+  }
+  if (strcmp(s, "OFF") == 0)           { *out = ANIM_OFF;           return true; }
+  if (strcmp(s, "STATIC") == 0)        { *out = ANIM_STATIC;        return true; }
+  if (strcmp(s, "PULSE") == 0)         { *out = ANIM_PULSE;         return true; }
+  if (strcmp(s, "INCANDESCENCE") == 0) { *out = ANIM_INCANDESCENCE; return true; }
+  if (strcmp(s, "SCROLL") == 0)        { *out = ANIM_SCROLL;        return true; }
+  return false;
+}
+
+// Palette : identifiant 0..4 ou nom, en majuscules.
+bool parsePalette(const char *s, uint8_t *out) {
+  uint16_t v;
+  if (parseUint(s, &v)) {
+    if (v <= PAL_FEU) {
+      *out = (uint8_t)v;
+      return true;
+    }
+    return false;
+  }
+  if (strcmp(s, "UNI") == 0)       { *out = PAL_UNI;       return true; }
+  if (strcmp(s, "DEUX") == 0)      { *out = PAL_DEUX;      return true; }
+  if (strcmp(s, "DEGRADE") == 0)   { *out = PAL_DEGRADE;   return true; }
+  if (strcmp(s, "ARCENCIEL") == 0) { *out = PAL_ARCENCIEL; return true; }
+  if (strcmp(s, "FEU") == 0)       { *out = PAL_FEU;       return true; }
+  return false;
+}
+
+// Noms pour la réponse STATE (chaînes en flash via F()).
+void printAnimName(uint8_t anim) {
+  switch (anim) {
+    case ANIM_STATIC:        Serial.print(F("static"));        break;
+    case ANIM_PULSE:         Serial.print(F("pulse"));         break;
+    case ANIM_INCANDESCENCE: Serial.print(F("incandescence")); break;
+    case ANIM_SCROLL:        Serial.print(F("scroll"));        break;
+    case ANIM_OFF:
+    default:                 Serial.print(F("off"));           break;
+  }
+}
+
+void printPaletteName(uint8_t palette) {
+  switch (palette) {
+    case PAL_DEUX:      Serial.print(F("deux"));      break;
+    case PAL_DEGRADE:   Serial.print(F("degrade"));   break;
+    case PAL_ARCENCIEL: Serial.print(F("arcenciel")); break;
+    case PAL_FEU:       Serial.print(F("feu"));       break;
+    case PAL_UNI:
+    default:            Serial.print(F("uni"));       break;
+  }
+}
+
+void printDirName(uint8_t dir) {
+  switch (dir) {
+    case DIR_REV:    Serial.print(F("rev"));    break;
+    case DIR_BOUNCE: Serial.print(F("bounce")); break;
+    case DIR_FWD:
+    default:         Serial.print(F("fwd"));    break;
   }
 }
 
 // ── Réponses ───────────────────────────────────────────────────────
 
-// STATE 1:18,fire,255,80,0,50,60;2:...;FPS=25
-//        id:leds,mode,r,g,b,speed,brightness
+// STATE v2 :
+// STATE 1:18,incandescence,uni,255,80,0,255,0,0,50,60,fwd,30;…;FPS=25
+//        id:leds,anim,palette,r,g,b,r2,g2,b2,speed,brightness,dir,depth
+//
+// Tout ce que le daemon écrit est relisible ici : c'est ce qui permet le
+// readback (comparer l'état RÉEL du MCU à l'état désiré).
 void emitState() {
   Serial.print(F("STATE "));
   for (uint8_t c = 0; c < MAX_CHANNELS; c++) {
@@ -262,7 +315,9 @@ void emitState() {
     Serial.print(':');
     Serial.print((int)channels[c].leds);
     Serial.print(',');
-    printModeName(channels[c].mode);
+    printAnimName(channels[c].anim);
+    Serial.print(',');
+    printPaletteName(channels[c].palette);
     Serial.print(',');
     Serial.print((int)channels[c].color[0]);
     Serial.print(',');
@@ -270,9 +325,19 @@ void emitState() {
     Serial.print(',');
     Serial.print((int)channels[c].color[2]);
     Serial.print(',');
+    Serial.print((int)channels[c].color2[0]);
+    Serial.print(',');
+    Serial.print((int)channels[c].color2[1]);
+    Serial.print(',');
+    Serial.print((int)channels[c].color2[2]);
+    Serial.print(',');
     Serial.print((int)channels[c].speed);
     Serial.print(',');
     Serial.print((int)channels[c].brightness);
+    Serial.print(',');
+    printDirName(channels[c].direction);
+    Serial.print(',');
+    Serial.print((int)channels[c].depth);
     Serial.print(';');
   }
   Serial.print(F("FPS="));
@@ -369,7 +434,6 @@ void handle_line(char *line) {
 #endif
       channels[c].leds = (uint8_t)v;
       fxDirty[c] = 1;
-      effectsResetSlice(stateOffsetOf(c), (uint8_t)v);
       syncControllers();   // réassigne pointeur + longueur du contrôleur
       Serial.print(F("OK CH "));
       Serial.print((int)(c + 1));
@@ -378,22 +442,71 @@ void handle_line(char *line) {
       return;
     }
 
+    if (strcmp(field, "ANIM") == 0) {
+      uint8_t a;
+      if (ntok != 4 || !parseAnim(tok[3], &a)) {
+        Serial.println(F("ERR BAD_VALUE"));
+        return;
+      }
+      channels[c].anim = a;
+      fxDirty[c] = 1;
+      Serial.print(F("OK CH "));
+      Serial.print((int)(c + 1));
+      Serial.print(F(" ANIM "));
+      Serial.println((int)channels[c].anim);
+      return;
+    }
+
+    if (strcmp(field, "PALETTE") == 0) {
+      uint8_t p;
+      if (ntok != 4 || !parsePalette(tok[3], &p)) {
+        Serial.println(F("ERR BAD_VALUE"));
+        return;
+      }
+      channels[c].palette = p;
+      fxDirty[c] = 1;
+      Serial.print(F("OK CH "));
+      Serial.print((int)(c + 1));
+      Serial.print(F(" PALETTE "));
+      Serial.println((int)channels[c].palette);
+      return;
+    }
+
+    if (strcmp(field, "DEPTH") == 0) {
+      uint16_t v;
+      if (ntok != 4 || !parseUint(tok[3], &v) || v > 100) {
+        Serial.println(F("ERR BAD_VALUE"));
+        return;
+      }
+      channels[c].depth = (uint8_t)v;
+      fxDirty[c] = 1;
+      Serial.print(F("OK CH "));
+      Serial.print((int)(c + 1));
+      Serial.print(F(" DEPTH "));
+      Serial.println((int)channels[c].depth);
+      return;
+    }
+
+    // ALIAS LEGACY (firmware 1.x) : `MODE <id|nom>` écrit le couple
+    // (anim, palette) selon la table de migration — un daemon plus ancien
+    // ou la sonde continuent de fonctionner.
     if (strcmp(field, "MODE") == 0) {
       uint8_t m;
       if (ntok != 4 || !parseMode(tok[3], &m)) {
         Serial.println(F("ERR BAD_VALUE"));
         return;
       }
-      channels[c].mode = m;
+      uint8_t a, p;
+      stateLegacyMode(m, &a, &p);
+      channels[c].anim = a;
+      channels[c].palette = p;
       fxDirty[c] = 1;
-      if (m == MODE_FIRE) {
-        // le feu repart d'un champ de chaleur vierge (sa tranche seule)
-        effectsResetSlice(stateOffsetOf(c), channels[c].leds);
-      }
+      // La réponse garde la forme 1.x (`OK CH n MODE <id>`) : c'est le
+      // contrat des clients legacy.
       Serial.print(F("OK CH "));
       Serial.print((int)(c + 1));
       Serial.print(F(" MODE "));
-      Serial.println((int)channels[c].mode);
+      Serial.println((int)m);
       return;
     }
 
@@ -460,6 +573,8 @@ void handle_line(char *line) {
         channels[c].direction = DIR_FWD;
       } else if (strcmp(tok[3], "REV") == 0) {
         channels[c].direction = DIR_REV;
+      } else if (strcmp(tok[3], "BOUNCE") == 0) {
+        channels[c].direction = DIR_BOUNCE;
       } else {
         Serial.println(F("ERR BAD_VALUE"));
         return;
@@ -468,7 +583,8 @@ void handle_line(char *line) {
       Serial.print(F("OK CH "));
       Serial.print((int)(c + 1));
       Serial.print(F(" DIR "));
-      Serial.println(channels[c].direction == DIR_REV ? F("rev") : F("fwd"));
+      printDirName(channels[c].direction);
+      Serial.println();
       return;
     }
 

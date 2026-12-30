@@ -85,6 +85,10 @@ _port = None                  # objet port ouvert (None = fermé)
 _port_name: Optional[str] = None
 _last_ack_at: float = 0.0     # horodatage monotone du dernier OK
 _firmware_version: Optional[str] = None
+# Dernier état RÉEL lu sur le MCU (`STATE`), ou None s'il n'a jamais été lu.
+# Décrit par :func:`parse_state_line` : ``{"format", "fps", "channels"}``.
+_mcu_state: Optional[dict] = None
+_mcu_read_at: Optional[float] = None      # epoch (time.time) de la lecture
 
 # ── État mémoire (protégé par _state_lock) ──────────────────────────
 _state_lock = threading.RLock()
@@ -146,6 +150,11 @@ def codi6_detect(preferred_port: Optional[str] = None) -> dict:
     Returns:
         ``{"available", "detected", "port", "port_source", "devices", "error"}``
         — ``port_source`` ∈ {None, "config", "auto", "by-id"}.
+
+    ``detected`` est vrai dès qu'un port est **connu** : un device vu sur le
+    bus (``auto``), un nom udev stable (``by-id``) ou un port imposé par
+    ``config.json`` (``config``) — ce dernier cas ne doit pas être annoncé
+    comme « non détecté » alors qu'on a un port à ouvrir.
     """
     result: Dict[str, Any] = {
         "available": codi6_available(),
@@ -198,7 +207,8 @@ def codi6_detect(preferred_port: Optional[str] = None) -> dict:
             result["port"] = by_id[0]
             result["port_source"] = "by-id"
 
-    result["detected"] = bool(devices) or result["port_source"] == "by-id"
+    result["detected"] = (bool(devices)
+                          or result["port_source"] in ("by-id", "config"))
     if not result["detected"]:
         result["error"] = (enumeration_error
                            or "Aucun CODI6 détecté (VID:PID 1a86:7523)")
@@ -240,11 +250,33 @@ def _drain(port) -> None:
             pass
 
 
-def _read_reply(port) -> str:
-    """Lit la première ligne non vide disponible avant ``ACK_TIMEOUT``."""
+def _read_reply(port, expected: str = "OK") -> str:
+    """Lit la réponse ATTENDUE (préfixe ``expected``) avant ``ACK_TIMEOUT``.
+
+    Les lignes hors séquence sont ignorées : ``BOOT …`` (émis par ``setup()``
+    à chaque reset DTR) n'est JAMAIS pris pour l'acquittement d'une commande,
+    pas plus qu'un ``STATE``/``PONG``/``VERSION`` en retard. On retourne la
+    première ligne qui commence par ``expected`` ou par ``ERR`` ; à défaut, la
+    première ligne inattendue (pour que l'appelant puisse la rapporter).
+    """
     deadline = time.monotonic() + ACK_TIMEOUT
     buffer = b""
-    while time.monotonic() < deadline:
+    unexpected = ""
+    while True:
+        while b"\n" in buffer:
+            raw, _, buffer = buffer.partition(b"\n")
+            line = raw.decode("ascii", "replace").strip()
+            if not line:
+                continue
+            if line.startswith(expected) or line.startswith("ERR"):
+                return line
+            if line.startswith("BOOT"):
+                _logger.debug("codi6 ← ligne de démarrage ignorée : %s", line)
+                continue
+            if not unexpected:
+                unexpected = line
+        if time.monotonic() >= deadline:
+            break
         try:
             waiting = port.in_waiting or 0
         except Exception:
@@ -253,41 +285,57 @@ def _read_reply(port) -> str:
             try:
                 buffer += port.read(waiting)
             except Exception:
-                return ""
-            if b"\n" in buffer:
-                break
+                return unexpected
         else:
             time.sleep(READ_POLL)
-    for raw in buffer.decode("ascii", "replace").splitlines():
-        line = raw.strip()
-        if line:
-            return line
-    return ""
+    tail = buffer.decode("ascii", "replace").strip()
+    if tail:
+        if tail.startswith(expected) or tail.startswith("ERR"):
+            return tail
+        if not unexpected and not tail.startswith("BOOT"):
+            unexpected = tail
+    return unexpected
 
 
-def _classify(reply: str) -> dict:
+# Préfixe attendu en réponse d'une commande d'INTERROGATION (les autres
+# commandes n'acquittent QUE par ``OK …``).
+_QUERY_PREFIXES = {"PING": "PONG", "VERSION": "VERSION", "STATE": "STATE"}
+
+
+def _expected_prefix(command: str) -> str:
+    """Préfixe de la réponse attendue pour ``command`` (``OK`` par défaut)."""
+    tokens = str(command or "").split()
+    head = tokens[0].upper() if tokens else ""
+    return _QUERY_PREFIXES.get(head, "OK")
+
+
+def _classify(reply: str, expected: str = "OK") -> dict:
     """Classe une réponse du firmware en ``{"ok", "ack", "error"}``.
 
-    ``OK …`` (et les réponses aux commandes d'interrogation ``PONG``,
-    ``VERSION``, ``STATE``, ``BOOT``) valent acquittement ; ``ERR …`` et une
-    absence de réponse sont des échecs — on n'invente jamais un ok.
+    RÈGLE STRICTE : une COMMANDE n'est acquittée QUE par ``OK …`` (ou par le
+    préfixe attendu quand la commande est une INTERROGATION : ``PONG`` pour
+    ``PING``, ``VERSION`` pour ``VERSION``, ``STATE`` pour ``STATE``).
+
+    ``PONG``, ``VERSION``, ``STATE`` et ``BOOT`` ne valent JAMAIS acquittement
+    d'une commande : un ``BOOT`` émis au reset DTR « acquittait » sinon la
+    première commande envoyée et masquait une désynchronisation silencieuse.
     """
     if not reply:
         return {"ok": False, "ack": "", "error": "aucune réponse (timeout ACK)"}
-    if reply.startswith("OK"):
-        return {"ok": True, "ack": reply, "error": None}
     if reply.startswith("ERR"):
         return {"ok": False, "ack": reply, "error": reply}
-    if reply.startswith(("PONG", "VERSION", "STATE", "BOOT")):
+    if reply.startswith(expected):
         return {"ok": True, "ack": reply, "error": None}
-    return {"ok": False, "ack": reply, "error": f"réponse inattendue : {reply!r}"}
+    return {"ok": False, "ack": reply,
+            "error": f"réponse inattendue ({expected} attendu) : {reply!r}"}
 
 
 def _send(cmd: str) -> dict:
     """Envoie UNE commande et lit son acquittement.
 
     **Point d'injection unique** de tout le matériel CODI6 : écrire une
-    ligne, lire jusqu'à ``OK``/``ERR``. Les tests remplacent cette fonction
+    ligne, lire jusqu'à ``OK``/``ERR`` (ou ``PONG``/``VERSION``/``STATE``
+    pour les commandes d'interrogation). Les tests remplacent cette fonction
     par un faux transport.
 
     Returns:
@@ -300,6 +348,7 @@ def _send(cmd: str) -> dict:
         return {"ok": False, "ack": "",
                 "error": f"commande vide ou > {MAX_LINE} caractères"}
 
+    expected = _expected_prefix(command)
     with _lock:
         port = _port
         if port is None:
@@ -310,10 +359,12 @@ def _send(cmd: str) -> dict:
         except Exception as exc:
             return {"ok": False, "ack": "",
                     "error": f"écriture impossible : {exc}"}
-        reply = _read_reply(port)
-        result = _classify(reply)
+        reply = _read_reply(port, expected)
+        result = _classify(reply, expected)
         if result["ok"]:
             _last_ack_at = time.monotonic()
+        _logger.debug("codi6 ← %s | → %s", command,
+                      result.get("ack") or result.get("error"))
         return result
 
 
@@ -436,39 +487,129 @@ def _color_triplet(color: Any) -> str:
     return f"{red},{green},{blue}"
 
 
-def _channel_commands(ch_id: int, old: dict, new: dict) -> List[str]:
-    """Lignes à envoyer pour passer du canal ``old`` au canal ``new``."""
+def _effect_colors(effect: Any) -> List[List[int]]:
+    """Les deux triplets d'un effet (``colors``, sinon les défauts)."""
+    from . import config as config_mod
+    colors = (effect or {}).get("colors") if isinstance(effect, dict) else None
+    if not isinstance(colors, (list, tuple)) or not colors:
+        return [config_mod.sanitize_color([255, 80, 0]),
+                config_mod.sanitize_color([255, 0, 0])]
+    first = config_mod.sanitize_color(colors[0])
+    second = (config_mod.sanitize_color(colors[1]) if len(colors) > 1
+              else config_mod.sanitize_color([255, 0, 0]))
+    return [first, second]
+
+
+def _firmware_tuple(version: Optional[str]) -> Optional[Tuple[int, ...]]:
+    """``"2.0.0"`` → ``(2, 0, 0)`` ; illisible → ``None``."""
+    if not isinstance(version, str):
+        return None
+    parts: List[int] = []
+    for chunk in version.strip().split("."):
+        try:
+            parts.append(int(chunk))
+        except (TypeError, ValueError):
+            return tuple(parts) if parts else None
+    return tuple(parts) if parts else None
+
+
+def _firmware_is_legacy() -> bool:
+    """``True`` si le firmware connu est antérieur à 2.0.0 (modèle 1.x).
+
+    Un firmware 1.x ne connaît que ``CH n MODE <id|nom>`` : il n'a ni
+    ``ANIM``/``PALETTE``/``DEPTH``, ni ``DIR bounce``. Version inconnue →
+    on suppose le protocole courant (c'est ce qu'écrit ce daemon).
+    """
+    parsed = _firmware_tuple(_firmware_version)
+    return bool(parsed) and parsed < (2, 0, 0)
+
+
+def _legacy_mode(effect: Any) -> str:
+    """Mode 1.x équivalent d'un couple (anim, palette) — repli du legacy.
+
+    Correspondance exacte d'abord (table de migration), puis repli par
+    animation : un firmware 1.x ne sait pas composer deux axes.
+    """
+    from . import config as config_mod
+    source = effect if isinstance(effect, dict) else {}
+    anim = source.get("anim")
+    palette = source.get("palette")
+    for mode, (legacy_anim, legacy_palette) in \
+            config_mod.CODI6_LEGACY_EFFECTS.items():
+        if anim == legacy_anim and palette == legacy_palette:
+            return mode
+    if anim == "static":
+        return "static"
+    if anim == "pulse":
+        return "breathe"
+    if anim == "incandescence":
+        return "fire"
+    if anim == "scroll":
+        return "rainbow" if palette == "arcenciel" else "chase"
+    return "off"
+
+
+def _channel_commands(ch_id: int, old: dict, new: dict,
+                      legacy: bool = False) -> List[str]:
+    """Lignes à envoyer pour passer du canal ``old`` au canal ``new``.
+
+    ``legacy=True`` (firmware < 2.0.0) : on n'émet QUE les commandes que ce
+    firmware connaît, avec ``CH n MODE <mode 1.x>`` dérivé du couple
+    (anim, palette). ``legacy=False`` : protocole v2 (``ANIM``, ``PALETTE``,
+    ``DEPTH``, ``DIR bounce``).
+    """
     commands: List[str] = []
     if old.get("leds") != new.get("leds"):
         commands.append(f"CH {ch_id} LEDS {int(new.get('leds', 0))}")
 
     old_effect = old.get("effect") or {}
     new_effect = new.get("effect") or {}
-    if old_effect.get("mode") != new_effect.get("mode"):
-        commands.append(f"CH {ch_id} MODE {new_effect.get('mode')}")
-    if old_effect.get("color") != new_effect.get("color"):
-        commands.append(f"CH {ch_id} COLOR {_color_triplet(new_effect.get('color'))}")
-    if old_effect.get("color2") != new_effect.get("color2"):
-        commands.append(f"CH {ch_id} COLOR2 {_color_triplet(new_effect.get('color2'))}")
+    if legacy:
+        old_mode = _legacy_mode(old_effect) if old_effect else None
+        new_mode = _legacy_mode(new_effect)
+        if old_mode != new_mode:
+            commands.append(f"CH {ch_id} MODE {new_mode}")
+    else:
+        if old_effect.get("anim") != new_effect.get("anim"):
+            commands.append(f"CH {ch_id} ANIM {new_effect.get('anim')}")
+        if old_effect.get("palette") != new_effect.get("palette"):
+            commands.append(f"CH {ch_id} PALETTE {new_effect.get('palette')}")
+
+    old_colors = _effect_colors(old_effect)
+    new_colors = _effect_colors(new_effect)
+    if not old_effect or old_colors[0] != new_colors[0]:
+        commands.append(f"CH {ch_id} COLOR {_color_triplet(new_colors[0])}")
+    if not old_effect or old_colors[1] != new_colors[1]:
+        commands.append(f"CH {ch_id} COLOR2 {_color_triplet(new_colors[1])}")
     if old_effect.get("speed") != new_effect.get("speed"):
         commands.append(f"CH {ch_id} SPEED {int(new_effect.get('speed', 0))}")
     if old_effect.get("brightness") != new_effect.get("brightness"):
         commands.append(
             f"CH {ch_id} BRIGHT {int(new_effect.get('brightness', 0))}")
     if old_effect.get("direction") != new_effect.get("direction"):
-        commands.append(f"CH {ch_id} DIR {new_effect.get('direction')}")
+        direction = new_effect.get("direction")
+        if legacy and direction == "bounce":
+            direction = "fwd"      # un firmware 1.x ignore `bounce`
+        commands.append(f"CH {ch_id} DIR {direction}")
+    if not legacy and old_effect.get("depth") != new_effect.get("depth"):
+        commands.append(f"CH {ch_id} DEPTH {int(new_effect.get('depth', 0))}")
     return commands
 
 
-def _state_commands(old: dict, new: dict, force: bool = False) -> List[str]:
+def _state_commands(old: dict, new: dict, force: bool = False,
+                    legacy: Optional[bool] = None) -> List[str]:
     """Lignes à envoyer pour passer de la section ``old`` à la section ``new``.
 
     Seuls les canaux 1..``MAX_CHANNELS`` (6) existent côté firmware.
-    En mode ``force`` (connexion : l'état du MCU est inconnu), les canaux
-    éteints ET sans LED déclarée sont ignorés — inutile d'écrire 40 lignes
-    pour des connecteurs libres qui ne pilotent rien.
+    En mode ``force`` (connexion, resynchronisation : l'état du MCU est
+    inconnu), les canaux NON CÂBLÉS, éteints ET sans LED déclarée sont
+    ignorés — inutile d'écrire 40 lignes pour des connecteurs libres qui ne
+    pilotent rien. Un canal câblé est TOUJOURS réémis (même éteint : le
+    ``CH n ANIM off`` remet le MCU d'équerre après un reset).
     """
     commands: List[str] = []
+    if legacy is None:
+        legacy = _firmware_is_legacy()
 
     old_fps = (old.get("device") or {}).get("fps")
     new_fps = (new.get("device") or {}).get("fps")
@@ -482,13 +623,17 @@ def _state_commands(old: dict, new: dict, force: bool = False) -> List[str]:
             continue
         if force:
             effect = new_channel.get("effect") or {}
-            if int(new_channel.get("leds", 0) or 0) <= 0 \
-                    and effect.get("mode", "off") == "off":
-                continue          # canal libre : rien à piloter
-            commands.extend(_channel_commands(ch_id, {}, new_channel))
+            wired = bool(new_channel.get("wired"))
+            if (not wired
+                    and int(new_channel.get("leds", 0) or 0) <= 0
+                    and effect.get("anim", "off") == "off"):
+                continue          # connecteur libre : rien à piloter
+            commands.extend(_channel_commands(ch_id, {}, new_channel,
+                                              legacy))
         else:
             previous = old_channels.get(ch_id) or {}
-            commands.extend(_channel_commands(ch_id, previous, new_channel))
+            commands.extend(_channel_commands(ch_id, previous, new_channel,
+                                              legacy))
     return commands
 
 
@@ -539,6 +684,233 @@ def _run_commands(commands: List[str]) -> dict:
     return {"ok": ok, "sent": sent, "errors": errors}
 
 
+# ═══════════════════════════════════════════════════════════════════
+# Readback `STATE` : l'état RÉEL du MCU
+# ═══════════════════════════════════════════════════════════════════
+# Le firmware 2.0.0 émet un `STATE` complet (anim, palette, couleurs,
+# vitesse, luminosité, direction, profondeur). C'est ce qui manquait pour
+# VOIR un canal noir (les ventilos éteints) : jusqu'ici l'API ne renvoyait
+# que la mémoire du daemon. Le format 1.x (``id:leds,mode,r,g,b,speed,
+# brightness``) reste décodé — la table de migration donne alors le couple
+# (anim, palette) et les champs non transmis ne sont pas comparés.
+
+_STATE_FIELDS_V2 = 13          # id:leds,anim,palette,r,g,b,r2,g2,b2,speed,
+#                                brightness,dir,depth
+_STATE_FIELDS_V1 = 7           # id:leds,mode,r,g,b,speed,brightness
+
+
+def parse_state_line(reply: str) -> Optional[dict]:
+    """Décode une ligne ``STATE …`` (format v1 ou v2), jamais d'exception.
+
+    Returns:
+        ``{"format": 1|2, "fps": int|None, "channels": {id: {...}}}`` — ou
+        ``None`` si la ligne n'est pas un ``STATE`` exploitable. Chaque
+        canal porte ``leds``, ``anim``, ``palette``, ``colors``, ``speed``,
+        ``brightness``, ``direction``, ``depth`` (les champs absents d'un
+        format 1.x valent ``None``).
+    """
+    from . import config as config_mod
+    raw = str(reply or "").strip()
+    if not raw.upper().startswith("STATE"):
+        return None
+    body = raw[5:].strip()
+    channels: Dict[int, dict] = {}
+    fps: Optional[int] = None
+    detected = 1
+    for token in body.split(";"):
+        token = token.strip()
+        if not token:
+            continue
+        if token.upper().startswith("FPS="):
+            try:
+                fps = int(token[4:])
+            except ValueError:
+                fps = None
+            continue
+        head, sep, rest = token.partition(":")
+        if not sep:
+            continue
+        parts = [part.strip() for part in rest.split(",")]
+        try:
+            ch_id = int(head)
+        except ValueError:
+            continue
+        if len(parts) >= _STATE_FIELDS_V2:
+            try:
+                detected = 2
+                channels[ch_id] = {
+                    "id": ch_id,
+                    "leds": int(parts[0]),
+                    "anim": parts[1].lower(),
+                    "palette": parts[2].lower(),
+                    "colors": [[int(parts[3]), int(parts[4]), int(parts[5])],
+                               [int(parts[6]), int(parts[7]), int(parts[8])]],
+                    "speed": int(parts[9]),
+                    "brightness": int(parts[10]),
+                    "direction": parts[11].lower(),
+                    "depth": int(parts[12]),
+                }
+            except ValueError:
+                continue
+        elif len(parts) >= _STATE_FIELDS_V1:
+            try:
+                mode = parts[1].lower()
+                anim, palette = config_mod.CODI6_LEGACY_EFFECTS.get(
+                    mode, (mode, "uni"))
+                channels[ch_id] = {
+                    "id": ch_id,
+                    "leds": int(parts[0]),
+                    "mode": mode,
+                    "anim": anim,
+                    "palette": palette,
+                    "colors": [[int(parts[2]), int(parts[3]), int(parts[4])],
+                               None],
+                    "speed": int(parts[5]),
+                    "brightness": int(parts[6]),
+                    "direction": None,
+                    "depth": None,
+                }
+            except ValueError:
+                continue
+    if not channels:
+        return None
+    return {"format": detected, "fps": fps, "channels": channels}
+
+
+def _read_mcu_state() -> Optional[dict]:
+    """Interroge le MCU (``STATE``) et retourne son état réel (ou None)."""
+    global _mcu_state, _mcu_read_at
+    result = _send("STATE")
+    if not result.get("ok"):
+        return None
+    parsed = parse_state_line(result.get("ack") or "")
+    with _lock:
+        _mcu_state = parsed
+        _mcu_read_at = time.time() if parsed else _mcu_read_at
+    return parsed
+
+
+def _state_mismatches(desired: Any, mcu: Optional[dict]) -> List[int]:
+    """Canaux dont l'état RÉEL du MCU diffère de l'état désiré.
+
+    On ne compare que ce que le MCU RAPPORTE : un firmware 1.x (format 1)
+    ne transmet que ``leds,mode,r,g,b,speed,brightness`` — la comparaison
+    porte alors sur le mode LEGACY équivalent (sinon un firmware 1.x
+    paraîtrait divergent pour toujours). Les connecteurs libres, sans LED
+    et éteints, ne sont pas comparés (ils ne sont pas poussés non plus).
+    """
+    if not isinstance(mcu, dict) or not isinstance(desired, dict):
+        return []
+    legacy = int(mcu.get("format") or 2) < 2
+    mcu_channels = mcu.get("channels") or {}
+    mismatched: List[int] = []
+    for channel in (desired.get("channels") or []):
+        ch_id = channel.get("id")
+        if not isinstance(ch_id, int):
+            continue
+        effect = channel.get("effect") or {}
+        if (not bool(channel.get("wired"))
+                and int(channel.get("leds", 0) or 0) <= 0
+                and effect.get("anim", "off") == "off"):
+            continue                       # connecteur libre : non piloté
+        state = mcu_channels.get(ch_id)
+        if state is None:
+            mismatched.append(ch_id)
+            continue
+        expected_colors = _effect_colors(effect)
+        found = (
+            int(channel.get("leds", 0) or 0) == state.get("leds")
+            and expected_colors[0] == (state.get("colors") or [None])[0]
+            and effect.get("speed") == state.get("speed")
+            and effect.get("brightness") == state.get("brightness")
+        )
+        if found and legacy:
+            found = _legacy_mode(effect) == state.get("mode")
+        elif found:
+            found = (effect.get("anim") == state.get("anim")
+                     and effect.get("palette") == state.get("palette"))
+            colors = state.get("colors") or [None, None]
+            if found and len(colors) > 1 and colors[1] is not None:
+                found = expected_colors[1] == colors[1]
+            if found and state.get("direction") is not None:
+                found = effect.get("direction") == state["direction"]
+            if found and state.get("depth") is not None:
+                found = effect.get("depth") == state["depth"]
+        if not found:
+            mismatched.append(ch_id)
+    return mismatched
+
+
+def codi6_verify_state(desired: Any = None, repair: bool = True) -> dict:
+    """Lit ``STATE``, compare au désiré et réémet les canaux divergents.
+
+    C'est le readback qui manquait : sans lui, un canal resté noir côté MCU
+    était invisible (l'API ne renvoyait que la mémoire du daemon).
+
+    Args:
+        desired: section ``codi6`` désirée (défaut : l'état mémoire).
+        repair: ``True`` → réémet les canaux divergents (une seule passe,
+            jamais de boucle), puis relit ``STATE`` pour re-vérifier.
+
+    Returns:
+        ``{"checked", "format", "mcu_channels", "initial_mismatch",
+        "mismatch", "repaired", "repaired_commands", "error"}`` — jamais
+        d'exception. ``initial_mismatch`` est l'écart AVANT réémission,
+        ``mismatch`` celui qui subsiste après.
+    """
+    target = desired if isinstance(desired, dict) else codi6_get_settings()
+    state = _read_mcu_state()
+    if state is None:
+        return {"checked": False, "format": None,
+                "mcu_channels": [], "mismatch": [],
+                "repaired": [], "repaired_commands": [],
+                "error": "aucun STATE exploitable"}
+    mismatch = _state_mismatches(target, state)
+    initial_mismatch = list(mismatch)
+    repaired: List[int] = []
+    commands: List[str] = []
+    if repair and mismatch:
+        by_id = {ch.get("id"): ch for ch in (target.get("channels") or [])}
+        for ch_id in mismatch:
+            channel = by_id.get(ch_id)
+            if channel is None:
+                continue
+            commands.extend(_channel_commands(ch_id, {}, channel))
+        if commands:
+            result = _run_commands(commands)
+            if result["ok"]:
+                repaired = list(mismatch)
+            state = _read_mcu_state() or state
+            mismatch = _state_mismatches(target, state)
+    return {
+        "checked": True,
+        "format": state.get("format"),
+        "mcu_channels": [state["channels"][cid]
+                         for cid in sorted(state.get("channels") or {})],
+        "initial_mismatch": initial_mismatch,
+        "mismatch": mismatch,
+        "repaired": repaired,
+        "repaired_commands": commands,
+        "error": None,
+    }
+
+
+def _run_and_verify(commands: List[str]) -> dict:
+    """``_run_commands`` + readback ``STATE`` (fil d'une poussée réelle).
+
+    Le readback n'a lieu QUE si des lignes sont parties et ont été
+    acquittées : une poussée vide ne mérite pas un aller-retour de plus.
+    """
+    result = _run_commands(commands)
+    if result["ok"] and commands:
+        verify = codi6_verify_state()
+        result["verify"] = verify
+        if verify.get("mismatch"):
+            _logger.warning("codi6 : le MCU diverge encore sur les canaux %s",
+                            verify["mismatch"])
+    return result
+
+
 def codi6_push_channel(ch_id: int, cfg: dict) -> dict:
     """Pousse UN canal — **uniquement** les lignes qui diffèrent.
 
@@ -581,28 +953,43 @@ def codi6_push_channel(ch_id: int, cfg: dict) -> dict:
     # d'autres — ces lignes-là doivent partir aussi.
     commands = _state_commands(current, normalized)
 
-    result = _run_commands(commands)
+    result = _run_and_verify(commands)
     if result["ok"]:
         with _state_lock:
             _ensure_settings()["channels"] = copy.deepcopy(
                 normalized["channels"])
     return {"ok": result["ok"], "sent": result["sent"],
-            "errors": result["errors"], "skipped": False}
+            "errors": result["errors"], "skipped": False,
+            "verify": result.get("verify")}
 
 
 def _dispatch(commands: List[str], non_blocking: bool = False) -> dict:
-    """Envoie (ou planifie) une liste de commandes déjà calculée."""
+    """Envoie (ou planifie) une liste de commandes déjà calculée.
+
+    Une liste VIDE n'est pas un envoi : le compte-rendu porte alors
+    ``nothing_to_push: True`` (en plus de ``unchanged``) pour qu'un appelant
+    ne confonde pas « rien à envoyer » avec « état poussé au MCU ». C'est
+    exactement le cas d'une poussée ``force=True`` sur un état où tous les
+    canaux sont éteints et non câblés.
+
+    Une poussée réellement acquittée est suivie d'un READBACK ``STATE``
+    (:func:`codi6_verify_state`) : l'état du MCU est comparé à l'état
+    désiré, et les canaux divergents sont réémis. C'est ce qui rend visible
+    un canal resté noir côté MCU (ventilos éteints).
+    """
     if not commands:
         return {"ok": True, "sent": [], "errors": [], "queued": 0,
-                "async": False, "unchanged": True}
+                "async": False, "unchanged": True,
+                "nothing_to_push": True}
     if non_blocking:
-        threading.Thread(target=_run_commands, args=(commands,), daemon=True,
-                         name="codi6-apply").start()
+        threading.Thread(target=_run_and_verify, args=(commands,),
+                         daemon=True, name="codi6-apply").start()
         return {"ok": True, "sent": [], "errors": [], "queued": len(commands),
-                "async": True, "unchanged": False}
-    result = _run_commands(commands)
+                "async": True, "unchanged": False,
+                "nothing_to_push": False}
+    result = _run_and_verify(commands)
     result.update({"queued": len(commands), "async": False,
-                   "unchanged": False})
+                   "unchanged": False, "nothing_to_push": False})
     return result
 
 
@@ -615,10 +1002,15 @@ def codi6_apply_state(section: Any, non_blocking: bool = False,
         non_blocking: ``True`` → l'envoi part dans un thread daemon et la
             fonction rend la main immédiatement (utilisé par la reprise
             au démarrage et par ``/api/restore``).
-        force: ``True`` → réémet tout (connexion : l'état du MCU est inconnu).
+        force: ``True`` → réémet tout (connexion, resynchronisation :
+            l'état du MCU est inconnu). Avec ``force=True``, toutes les
+            lignes sont régénérées même si l'état mémoire n'a pas changé —
+            c'est le seul moyen de rallumer un boîtier qui a redémarré
+            (EEPROM invalide ⇒ tous les canaux ``off`` côté MCU).
 
     Returns:
-        ``{"ok", "sent": [...], "errors": [...], "queued": int, "async": bool}``
+        ``{"ok", "sent": [...], "errors": [...], "queued": int, "async": bool,
+        "unchanged": bool, "nothing_to_push": bool}``
     """
     from . import config as config_mod
 
@@ -660,47 +1052,77 @@ def codi6_connect(timeout: float = READY_TIMEOUT,
 
     Séquence : détection → ouverture exclusive → ``PING``/``PONG`` (toutes
     les 300 ms jusqu'à ``timeout``) → ``VERSION`` → poussée complète de
-    l'état mémoire.
+    l'état mémoire → READBACK ``STATE`` (comparaison + réémission des
+    canaux divergents).
+
+    La version du firmware conditionne le JEU DE COMMANDES : un firmware
+    < 2.0.0 ne connaît que `CH n MODE <id|nom>` (modèle d'effets 1.x) — le
+    daemon continue alors en mode LEGACY et le signale dans le statut.
+
+    Idempotence : un port DÉJÀ OUVERT dont le dernier acquittement est
+    encore frais (``_is_connected_locked()``) rend ``ok`` immédiatement.
+    Un port ouvert mais dont l'ACK est périmé ne vaut PAS ``ok`` : le MCU a
+    pu redémarrer (DTR) ou l'état du lien n'est plus prouvé — on refait
+    ``PING``/``PONG`` puis la poussée forcée (sans rouvrir le port).
 
     Returns:
-        ``{"ok", "connected", "port", "firmware", "error"}`` — jamais
-        d'exception ; ``ok=False`` si pyserial ou le device manque.
+        ``{"ok", "connected", "port", "firmware", "applied", "sent",
+        "errors", "nothing_to_push", "verify", "error"}`` — jamais
+        d'exception ; ``ok=False`` si pyserial ou le device manque
+        (``ok=True`` veut dire « le lien est amorcé, le MCU a répondu au
+        PING » ; ``applied`` dit si la poussée initiale a été acquittée en
+        entier et ``error`` porte la première erreur de poussée le cas
+        échéant).
     """
     global _port, _port_name, _firmware_version
 
     if not codi6_available():
         return {"ok": False, "connected": False, "port": None,
-                "firmware": None,
+                "firmware": None, "applied": False, "sent": [],
+                "errors": [], "nothing_to_push": False,
                 "error": "pyserial n'est pas installé (pip install 'pyserial>=3.5')"}
 
+    port_name: Optional[str] = None
     with _lock:
         if _port is not None:
-            return {"ok": True, "connected": _is_connected_locked(),
-                    "port": _port_name, "firmware": _firmware_version,
-                    "error": None}
+            if _is_connected_locked():
+                # Lien vivant et prouvé : rien à refaire.
+                return {"ok": True, "connected": True, "port": _port_name,
+                        "firmware": _firmware_version, "applied": True,
+                        "sent": [], "errors": [], "nothing_to_push": False,
+                        "error": None}
+            # Port ouvert MAIS acquittement périmé : on ré-amorce le lien
+            # sur le port existant (pas de réouverture → pas de DTR).
+            port_name = _port_name
 
-    detect = codi6_detect(preferred_port=preferred_port)
-    port_name = detect.get("port")
-    if not port_name:
-        return {"ok": False, "connected": False, "port": None,
-                "firmware": None,
-                "error": detect.get("error") or "Aucun CODI6 détecté"}
+    if port_name is None:
+        detect = codi6_detect(preferred_port=preferred_port)
+        port_name = detect.get("port")
+        if not port_name:
+            return {"ok": False, "connected": False, "port": None,
+                    "firmware": None, "applied": False, "sent": [],
+                    "errors": [], "nothing_to_push": False,
+                    "error": detect.get("error") or "Aucun CODI6 détecté"}
 
     with _lock:
-        if _port is not None:      # course entre deux appels
-            return {"ok": True, "connected": _is_connected_locked(),
-                    "port": _port_name, "firmware": _firmware_version,
+        if _port is None:           # (re)ouverture exclusive
+            try:
+                _port = _open_port(port_name)
+            except Exception as exc:
+                _port = None
+                _port_name = None
+                return {"ok": False, "connected": False, "port": port_name,
+                        "firmware": None, "applied": False, "sent": [],
+                        "errors": [], "nothing_to_push": False,
+                        "error": f"ouverture de {port_name} impossible : {exc}"}
+            _port_name = port_name
+            _firmware_version = None
+        elif _is_connected_locked():     # course entre deux appels
+            return {"ok": True, "connected": True, "port": _port_name,
+                    "firmware": _firmware_version, "applied": True,
+                    "sent": [], "errors": [], "nothing_to_push": False,
                     "error": None}
-        try:
-            _port = _open_port(port_name)
-        except Exception as exc:
-            _port = None
-            _port_name = None
-            return {"ok": False, "connected": False, "port": port_name,
-                    "firmware": None,
-                    "error": f"ouverture de {port_name} impossible : {exc}"}
-        _port_name = port_name
-        _firmware_version = None
+        port_name = _port_name
 
     # ── PING / PONG : le CH340 se réveille parfois lentement ──────
     deadline = time.monotonic() + max(0.1, float(timeout))
@@ -713,7 +1135,8 @@ def codi6_connect(timeout: float = READY_TIMEOUT,
     if not ready:
         codi6_close()
         return {"ok": False, "connected": False, "port": port_name,
-                "firmware": None,
+                "firmware": None, "applied": False, "sent": [],
+                "errors": [], "nothing_to_push": False,
                 "error": "aucune réponse au PING (port occupé ou MCU muet ?)"}
 
     version = _send("VERSION")
@@ -723,18 +1146,44 @@ def codi6_connect(timeout: float = READY_TIMEOUT,
 
     # ── Poussée initiale : l'état du MCU est inconnu, on réémet tout ──
     apply_result = codi6_apply_state(codi6_get_settings(), force=True)
+    push_errors = [str(item) for item in (apply_result.get("errors") or [])]
+    sent = [str(item) for item in (apply_result.get("sent") or [])]
+    applied = bool(apply_result.get("ok"))
+    verify = apply_result.get("verify")
 
     with _lock:
         connected = _is_connected_locked()
+        firmware = _firmware_version
+    if _firmware_is_legacy():
+        _logger.warning(
+            "codi6 : firmware %s — modèle d'effets 1.x (MODE legacy), "
+            "palette × animation indisponible", firmware)
+    _logger.info("codi6 : lien %s amorcé — %d ligne(s) envoyée(s), %d erreur(s)",
+                 port_name, len(sent), len(push_errors))
+    if sent:
+        _logger.info("codi6 : lignes envoyées : %s", " | ".join(sent))
+    if push_errors:
+        _logger.warning("codi6 : poussée initiale incomplète : %s",
+                        " | ".join(push_errors))
+    if isinstance(verify, dict) and verify.get("mismatch"):
+        _logger.warning("codi6 : readback STATE — canaux divergents : %s",
+                        verify["mismatch"])
+
+    error = None
+    if not applied:
+        error = push_errors[0] if push_errors else "poussée initiale incomplète"
     return {"ok": True, "connected": connected, "port": _port_name,
-            "firmware": _firmware_version,
-            "error": None if apply_result.get("ok") else
-                     (apply_result.get("errors") or [None])[0]}
+            "firmware": firmware, "applied": applied,
+            "sent": sent, "errors": push_errors,
+            "nothing_to_push": bool(apply_result.get("nothing_to_push")),
+            "verify": verify,
+            "error": error}
 
 
 def codi6_close() -> dict:
     """Ferme le port série (idempotent) et oublie l'état du lien."""
     global _port, _port_name, _last_ack_at, _firmware_version
+    global _mcu_state, _mcu_read_at
 
     with _lock:
         port = _port
@@ -742,6 +1191,8 @@ def codi6_close() -> dict:
         _port_name = None
         _last_ack_at = 0.0
         _firmware_version = None
+        _mcu_state = None
+        _mcu_read_at = None
     if port is not None:
         try:
             port.close()
@@ -759,7 +1210,13 @@ def codi6_status(probe: bool = False) -> dict:
 
     Returns:
         ``{"available", "detected", "port", "connected", "firmware",
-        "channels", "error"}``.
+        "channels", "mcu_channels", "mcu_mismatch", "mcu_checked_at",
+        "legacy_firmware", "firmware_note", "error"}``.
+
+    ``mcu_channels`` est le dernier état RÉEL lu sur le MCU (``STATE``),
+    ``mcu_mismatch`` la liste des canaux où le MCU diverge de la mémoire du
+    daemon. Les deux valent ``None``/``[]`` tant qu'aucun readback n'a eu
+    lieu (on ne prétend pas connaître l'état du boîtier).
     """
     detect = codi6_detect()
     with _lock:
@@ -767,19 +1224,35 @@ def codi6_status(probe: bool = False) -> dict:
         connected = _is_connected_locked()
         port_open = _port is not None
         firmware = _firmware_version
+        mcu_state = copy.deepcopy(_mcu_state)
+        mcu_read_at = _mcu_read_at
+        legacy = _firmware_is_legacy()
     if probe and port_open and not connected:
         if _send("PING").get("ok"):
             with _lock:
                 connected = _is_connected_locked()
     with _state_lock:
-        channels = copy.deepcopy(_ensure_settings().get("channels") or [])
+        settings = copy.deepcopy(_ensure_settings())
+    channels = settings.get("channels") or []
+    mcu_channels = ([mcu_state["channels"][cid]
+                     for cid in sorted(mcu_state.get("channels") or {})]
+                    if mcu_state else None)
+    firmware_note = None
+    if legacy:
+        firmware_note = (f"firmware {firmware} : modèle d'effets simplifié"
+                         " (palette × animation indisponible, mode 1.x)")
     return {
         "available": detect["available"],
         "detected": detect["detected"],
         "port": open_name or detect["port"],
         "connected": connected,
         "firmware": firmware,
+        "legacy_firmware": legacy,
+        "firmware_note": firmware_note,
         "channels": channels,
+        "mcu_channels": mcu_channels,
+        "mcu_mismatch": _state_mismatches(settings, mcu_state),
+        "mcu_checked_at": mcu_read_at,
         "error": detect["error"],
     }
 
@@ -905,9 +1378,17 @@ def avrdude_command(port: str, hex_path: str,
     ce que fait l'IDE Arduino pour un UNO/CH340 à bootloader optiboot
     (``arduino_auto``/``wiring`` ne conviennent pas ici, voir
     ``firmware/codi6/README.md``).
+
+    ``-D`` = **désactive l'effacement automatique** (auto-erase) de la flash.
+    Sans lui, avrdude efface TOUTE la puce avant d'écrire — EEPROM
+    comprise : l'état des canaux (magie + version + CRC + réglages) était
+    perdu à chaque flash. Avec ``-D``, seul ce que le ``.hex`` couvre est
+    réécrit et l'EEPROM survit (le firmware repart de ses réglages, et le
+    daemon repousse quand même l'état : comportement nominal).
     """
     return [
         avrdude or "avrdude",
+        "-D",
         "-c", AVRDUDE_PROGRAMMER,
         "-p", AVRDUDE_MCU,
         "-P", str(port),
@@ -934,18 +1415,29 @@ def _reconnect_after_flash(port_name: str) -> dict:
     fait PING/PONG (avec réessais : le CH340 ré-énumère) puis une poussée
     **forcée** de l'état mémoire — exactement ce qu'il faut après un reset
     DTR. Jamais d'exception.
+
+    Le compte-rendu porte ``sent``/``errors`` (lignes envoyées et refusées)
+    pour que ``codi6_flash`` les journalise : sans trace, un échec de
+    poussée post-flash est indiscernable d'un succès.
     """
     if not codi6_available():
         return {"ok": False, "connected": False, "port": None,
-                "firmware": None,
+                "firmware": None, "applied": False, "sent": [],
+                "errors": [], "nothing_to_push": False,
                 "error": "pyserial n'est pas installé (pip install 'pyserial>=3.5')"}
     timeout = max(READY_TIMEOUT, FLASH_RECONNECT_TIMEOUT)
     try:
-        return codi6_connect(timeout=timeout, preferred_port=port_name)
+        result = codi6_connect(timeout=timeout, preferred_port=port_name)
     except Exception as exc:  # pragma: no cover - codi6_connect ne lève pas
         return {"ok": False, "connected": False, "port": port_name,
-                "firmware": None,
+                "firmware": None, "applied": False, "sent": [],
+                "errors": [], "nothing_to_push": False,
                 "error": f"réouverture impossible : {exc}"}
+    _logger.info("codi6 flash : reconnexion sur %s → ok=%s, %d ligne(s), "
+                 "%d erreur(s)", port_name, bool(result.get("ok")),
+                 len(result.get("sent") or []),
+                 len(result.get("errors") or []))
+    return result
 
 
 def codi6_flash(port: Optional[str] = None, timeout: float = FLASH_TIMEOUT,
@@ -1056,18 +1548,37 @@ def codi6_flash(port: Optional[str] = None, timeout: float = FLASH_TIMEOUT,
         #    boîtier sans lien).
         reconnect = _reconnect_after_flash(port_name)
         result["reconnect"] = reconnect
+        reconnect_error: Optional[str] = None
+        suffix: Optional[str] = None
         if not reconnect.get("ok"):
             reconnect_error = str(reconnect.get("error") or "échec")
+            suffix = f"port non rouvert : {reconnect_error}"
+        elif reconnect.get("error"):
+            # Port rouvert et PING acquitté, MAIS la poussée de l'état a
+            # échoué (ERR ou pas d'ACK) : sans ce cas, l'échec était masqué
+            # par un `ok=True` et l'UI annonçait « état ré-appliqué ».
+            reconnect_error = str(reconnect.get("error"))
+            suffix = f"état non ré-appliqué : {reconnect_error}"
+        if suffix:
             if result["error"]:
-                result["error"] += f" ; port non rouvert : {reconnect_error}"
+                result["error"] += f" ; {suffix}"
             elif flashed:
-                result["error"] = ("firmware flashé mais port non rouvert : "
-                                   + reconnect_error)
+                result["error"] = f"firmware flashé mais {suffix}"
             else:  # pragma: no cover - déjà couvert par le premier cas
-                result["error"] = f"port non rouvert : {reconnect_error}"
-        result["ok"] = bool(flashed and reconnect.get("ok"))
+                result["error"] = suffix
+        result["ok"] = bool(flashed and reconnect.get("ok")
+                            and not reconnect.get("error"))
         if result["ok"]:
             result["error"] = None
+        # 4) Trace : quelles lignes sont parties / ont été refusées après le
+        #    flash (diagnostic « LED éteintes après flash »).
+        pushed = [str(line) for line in (reconnect.get("sent") or [])]
+        if pushed:
+            _logger.info("codi6 flash : %d ligne(s) envoyée(s) après flash : %s",
+                         len(pushed), " | ".join(pushed))
+        if reconnect_error:
+            _logger.warning("codi6 flash : reconnexion incomplète sur %s : %s",
+                            port_name, reconnect_error)
         return result
     finally:
         _flash_lock.release()
@@ -1099,6 +1610,8 @@ __all__ = [
     "codi6_apply_state",
     "codi6_save_eeprom",
     "codi6_layout",
+    "codi6_verify_state",
+    "parse_state_line",
     "codi6_firmware_info",
     "codi6_flash",
     "avrdude_command",

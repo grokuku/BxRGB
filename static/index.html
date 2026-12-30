@@ -465,11 +465,13 @@
           <div class="codi6-status" id="codi6-status">
             <p class="hint">Recherche du contrôleur ARGB CODI6 (Arduino UNO, CH340)...</p>
           </div>
-          <!-- Bandeau honnête : le boîtier n'a aucun readback d'état.
-               On affiche « commandes acquittées » et non « état vérifié ». -->
-          <div class="scope-note">ⓘ <b>Le CODI6 ne renvoie pas son état</b> : la référence est le
-            fichier de config (section <code>codi6</code>). Chaque réglage est <b>acquitté</b> par le
-            boîtier (<code>OK …</code>) ; « connecté » veut dire qu'une commande a été acquittée récemment.</div>
+          <!-- Bandeau honnête : l'état du boîtier est RELU (STATE, firmware ≥ 2.0.0).
+               Un canal divergent est signalé, jamais masqué. -->
+          <div class="scope-note">ⓘ <b>Le boîtier est relu</b> : depuis le firmware 2.0.0 le MCU
+            répond à <code>STATE</code>. Chaque poussée est comparée à l'état <b>réel</b> du
+            boîtier, les canaux divergents sont réémis, et « MCU ≠ mémoire » s'affiche
+            si le boîtier ne suit pas. La référence persistée reste la section
+            <code>codi6</code> de la configuration.</div>
         </div>
 
         <div class="card">
@@ -536,9 +538,12 @@
             <span class="card-title">🎛 Connecteurs RGB</span>
             <span class="badge" id="codi6-channels-badge">6 connecteurs</span>
           </div>
-          <div class="hint" style="margin-bottom:10px;">Nombre de LED par connecteur, puis l'effet de
-            chacun — comme pour les barrettes de RAM. Les connecteurs 5 et 6 sont libres côté boîtier
-            (D10 / D11) : « Activer » les câble.</div>
+          <div class="hint" style="margin-bottom:10px;">Nombre de LED par connecteur, puis
+            <b>animation</b> × <b>palette</b> (deux axes indépendants : l'animation dit comment la bande
+            vit, la palette ce qu'elle montre) — comme pour les barrettes de RAM. Les contrôles
+            s'adaptent : deux couleurs seulement si la palette en lit deux, sens du défilement
+            seulement en <i>défilement</i>, profondeur si l'animation en a une. Les connecteurs 5 et 6
+            sont libres côté boîtier (D10 / D11) : « Activer » les câble.</div>
           <!-- Cartes des 6 canaux — rendues par app.js (codi6RenderChannels). -->
           <div class="codi6-channels" id="codi6-channels"></div>
           <div class="hint hidden" id="codi6-channels-hint">Réglages CODI6 indisponibles (serveur injoignable).</div>

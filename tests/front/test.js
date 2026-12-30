@@ -873,9 +873,23 @@
     check('port série affiché',
       document.getElementById('codi6-status').textContent.indexOf('/dev/ttyUSB0') !== -1,
       document.getElementById('codi6-status').textContent);
-    check('bandeau honnête (pas de readback d\'état)',
+    check('bandeau honnête (readback STATE annoncé)',
       document.querySelector('#tab-codi6 .scope-note').textContent
-        .indexOf('ne renvoie pas son état') !== -1);
+        .indexOf('boîtier est relu') !== -1);
+    check('readback : état du boîtier conforme',
+      document.getElementById('codi6-status').textContent
+        .indexOf('État du boîtier conforme') !== -1,
+      document.getElementById('codi6-status').textContent.slice(0, 200));
+    check('deux sélecteurs par canal (palette + animation)',
+      !!document.getElementById('codi6-ch-1-anim') &&
+      !!document.getElementById('codi6-ch-1-palette'));
+    check('palette uni : pas de seconde couleur affichée',
+      document.getElementById('codi6-ch-1-color2-block')
+        .classList.contains('hidden'));
+    check('incandescence : curseur de profondeur affiché',
+      !document.getElementById('codi6-ch-1-depth-row').classList.contains('hidden'));
+    check('incandescence : sens du défilement masqué',
+      document.getElementById('codi6-ch-1-dir-block').classList.contains('hidden'));
     check('aperçu canvas présent + pastilles dessinées',
       (function () {
         const c = document.getElementById('codi6-preview');
@@ -893,7 +907,7 @@
       document.getElementById('codi6-btn-flash').disabled === false, 5000);
     check('firmware embarqué détecté : bouton Installer actif', fwReady);
     check('firmware : version + taille affichées',
-      document.getElementById('codi6-fw-info').textContent.indexOf('1.0.0') !== -1 &&
+      document.getElementById('codi6-fw-info').textContent.indexOf('2.0.0') !== -1 &&
       document.getElementById('codi6-fw-info').textContent.indexOf('12345') !== -1,
       document.getElementById('codi6-fw-info').textContent.slice(0, 160));
     check('firmware : badge Prêt',
@@ -927,21 +941,66 @@
         .indexOf('CODI6 canal 2 : longueur 18 → 36') !== -1, 2500),
       document.getElementById('dirty-badge').title);
 
-    // 2) Effet du connecteur 1 → arc-en-ciel.
-    const mode1 = document.getElementById('codi6-ch-1-mode');
-    mode1.value = 'rainbow';
-    mode1.dispatchEvent(new Event('change', { bubbles: true }));
+    // 2) Deux axes indépendants sur le connecteur 1 : animation + palette.
+    const anim1 = document.getElementById('codi6-ch-1-anim');
+    anim1.value = 'scroll';
+    anim1.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(800);
+    let palette1 = document.getElementById('codi6-ch-1-palette');
+    palette1.value = 'arcenciel';
+    palette1.dispatchEvent(new Event('change', { bubbles: true }));
     await sleep(800);
     applies = calls(await stats(), '/api/codi6/apply');
     last = applies[applies.length - 1];
-    check('apply porte l\'effet rainbow sur le canal 1',
+    check('apply porte animation scroll + palette arcenciel (canal 1)',
       !!last && last.body.channels.some((c) => Number(c.id) === 1 &&
-        c.effect && c.effect.mode === 'rainbow'),
+        c.effect && c.effect.anim === 'scroll' &&
+        c.effect.palette === 'arcenciel'),
       last && JSON.stringify(last.body.channels && last.body.channels[0]));
-    check('dirty : « CODI6 canal 1 : effet Feu → Arc-en-ciel »',
+    check('dirty : « CODI6 canal 1 : animation Incandescence → Défilement »',
       await waitFor(() => document.getElementById('dirty-badge').title
-        .indexOf('CODI6 canal 1 : effet Feu → Arc-en-ciel') !== -1, 2500),
+        .indexOf('CODI6 canal 1 : animation Incandescence → Défilement') !== -1, 2500),
       document.getElementById('dirty-badge').title);
+    check('dirty : « CODI6 canal 1 : palette Uni → Arc-en-ciel »',
+      await waitFor(() => document.getElementById('dirty-badge').title
+        .indexOf('CODI6 canal 1 : palette Uni → Arc-en-ciel') !== -1, 2500),
+      document.getElementById('dirty-badge').title);
+    // Contrôles conditionnels : le défilement affiche le sens, arc-en-ciel
+    // n'a qu'une couleur.
+    check('scroll : sens du défilement affiché',
+      !document.getElementById('codi6-ch-1-dir-block').classList.contains('hidden'));
+    check('scroll : trois sens proposés (aller / retour / aller-retour)',
+      document.querySelectorAll('#codi6-ch-1-dir option').length === 3);
+    check('arc-en-ciel : toujours une seule couleur',
+      document.getElementById('codi6-ch-1-color2-block')
+        .classList.contains('hidden'));
+    // Palette « deux couleurs » → la 2e couleur apparaît.
+    palette1 = document.getElementById('codi6-ch-1-palette');
+    palette1.value = 'degrade';
+    palette1.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(800);
+    check('palette dégradé : la seconde couleur apparaît',
+      !document.getElementById('codi6-ch-1-color2-block').classList.contains('hidden'));
+    palette1 = document.getElementById('codi6-ch-1-palette');
+    palette1.value = 'arcenciel';
+    palette1.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(800);
+
+    // 2bis) Combinaison sans effet visible : uni × défilement ⇒ badge.
+    const anim2 = document.getElementById('codi6-ch-2-anim');
+    anim2.value = 'scroll';
+    anim2.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(800);
+    check('uni × défilement : avertissement affiché (non bloquant)',
+      !document.getElementById('codi6-ch-2-note').classList.contains('hidden') &&
+      document.getElementById('codi6-ch-2-note').textContent
+        .indexOf('Palette unie') !== -1,
+      document.getElementById('codi6-ch-2-note').textContent);
+    anim2.value = 'incandescence';
+    anim2.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(800);
+    check('incandescence : plus d\'avertissement',
+      document.getElementById('codi6-ch-2-note').classList.contains('hidden'));
 
     // 3) Couleur du connecteur 1 → #112233 (pastille hex).
     const color1 = document.getElementById('codi6-ch-1-color');
@@ -1047,9 +1106,11 @@
     check('référence : canal 2 = 36 LED',
       !!savedRef.codi6 && savedRef.codi6.channels[1].leds === 36,
       savedRef.codi6 && savedRef.codi6.channels[1].leds);
-    check('référence : canal 1 effet rainbow + couleur #112233',
-      savedRef.codi6.channels[0].effect.mode === 'rainbow' &&
-      savedRef.codi6.channels[0].effect.color.join(',') === '17,34,51');
+    check('référence : canal 1 scroll × arcenciel + couleur #112233',
+      savedRef.codi6.channels[0].effect.anim === 'scroll' &&
+      savedRef.codi6.channels[0].effect.palette === 'arcenciel' &&
+      savedRef.codi6.channels[0].effect.colors[0].join(',') === '17,34,51',
+      JSON.stringify(savedRef.codi6.channels[0].effect));
     check('après save : plus de dirty',
       document.getElementById('btn-save').disabled === true);
 
@@ -1075,9 +1136,12 @@
     check('Cancel restaure le canal 2 à 36 LED',
       document.getElementById('codi6-ch-2-leds').value === '36',
       document.getElementById('codi6-ch-2-leds').value);
-    check('Cancel restaure l\'effet arc-en-ciel du canal 1',
-      document.getElementById('codi6-ch-1-mode').value === 'rainbow',
-      document.getElementById('codi6-ch-1-mode').value);
+    check('Cancel restaure l\'animation défilement du canal 1',
+      document.getElementById('codi6-ch-1-anim').value === 'scroll',
+      document.getElementById('codi6-ch-1-anim').value);
+    check('Cancel restaure la palette arc-en-ciel du canal 1',
+      document.getElementById('codi6-ch-1-palette').value === 'arcenciel',
+      document.getElementById('codi6-ch-1-palette').value);
     check('après cancel : badge dirty masqué',
       document.getElementById('dirty-badge').hidden === true);
 
@@ -1093,12 +1157,12 @@
       document.getElementById('codi6-flash-result').textContent);
     check('résultat : message + durée',
       document.getElementById('codi6-flash-result').textContent
-        .indexOf('Firmware 1.0.0 installé') !== -1 &&
+        .indexOf('Firmware 2.0.0 installé') !== -1 &&
       document.getElementById('codi6-flash-result').textContent.indexOf('4.5') !== -1,
       document.getElementById('codi6-flash-result').textContent);
     check('toast de succès affiché', await waitFor(() => Array.prototype.some.call(
       document.querySelectorAll('.holaf-toast__message'),
-      (el) => el.textContent.indexOf('Firmware 1.0.0 installé') !== -1), 3000),
+      (el) => el.textContent.indexOf('Firmware 2.0.0 installé') !== -1), 3000),
       Array.prototype.map.call(document.querySelectorAll('.holaf-toast__message'),
         (el) => el.textContent).join(' | '));
     check('progression masquée après le flash',
@@ -1122,9 +1186,12 @@
     check('F5 : longueur du canal 2 réhydratée (36)',
       document.getElementById('codi6-ch-2-leds').value === '36',
       document.getElementById('codi6-ch-2-leds').value);
-    check('F5 : effet du canal 1 réhydraté (rainbow)',
-      document.getElementById('codi6-ch-1-mode').value === 'rainbow',
-      document.getElementById('codi6-ch-1-mode').value);
+    check('F5 : animation du canal 1 réhydratée (scroll)',
+      document.getElementById('codi6-ch-1-anim').value === 'scroll',
+      document.getElementById('codi6-ch-1-anim').value);
+    check('F5 : palette du canal 1 réhydratée (arcenciel)',
+      document.getElementById('codi6-ch-1-palette').value === 'arcenciel',
+      document.getElementById('codi6-ch-1-palette').value);
     check('F5 : couleur du canal 1 réhydratée (#112233)',
       document.getElementById('codi6-ch-1-color-hex').textContent === '#112233',
       document.getElementById('codi6-ch-1-color-hex').textContent);
@@ -1356,12 +1423,58 @@
       document.getElementById('codi6-btn-flash').disabled === false, 4000));
   }
 
+  /* ═══ ?test=codi6-pushfail — flash OK mais poussée de l'état refusée ═══ */
+  async function suiteCodi6PushFail() {
+    const ready = await waitFor(() =>
+      document.getElementById('codi6-btn-flash').disabled === false, 8000);
+    check('bouton Installer actif', ready);
+    document.getElementById('codi6-btn-flash').click();
+    const failed = await waitFor(() =>
+      document.getElementById('codi6-flash-result').classList.contains('err'), 8000);
+    check('poussée refusée : résultat d\'échec affiché', failed,
+      document.getElementById('codi6-flash-result').textContent);
+    check('poussée refusée : reconnect.error affiché',
+      document.getElementById('codi6-flash-result').textContent
+        .indexOf('ERR BAD_VALUE') !== -1,
+      document.getElementById('codi6-flash-result').textContent);
+    check('poussée refusée : pas de « état courant ré-appliqué » mensonger',
+      document.getElementById('codi6-flash-result').textContent
+        .indexOf('état courant ré-appliqué') === -1,
+      document.getElementById('codi6-flash-result').textContent);
+    check('poussée refusée : bouton réactivé', await waitFor(() =>
+      document.getElementById('codi6-btn-flash').disabled === false, 4000));
+  }
+
+  /* ═══ ?test=codi6-mismatch — le MCU ne suit pas : badge « MCU ≠ mémoire » ═══ */
+  async function suiteCodi6Mismatch() {
+    await waitFor(() => document.querySelectorAll('#codi6-channels .codi6-ch').length === 6, 8000);
+    await waitFor(() => document.getElementById('codi6-status').textContent
+      .indexOf('MCU ≠ mémoire') !== -1, 6000);
+    check('statut : divergence MCU signalée',
+      document.getElementById('codi6-status').textContent
+        .indexOf('MCU ≠ mémoire') !== -1,
+      document.getElementById('codi6-status').textContent.slice(0, 200));
+    check('statut : canaux divergents listés',
+      document.getElementById('codi6-status').textContent.indexOf('1, 2, 3') !== -1,
+      document.getElementById('codi6-status').textContent.slice(0, 220));
+    check('statut : état réel du boîtier affiché',
+      document.getElementById('codi6-status').textContent.indexOf('incandescence') !== -1 ||
+      document.getElementById('codi6-status').textContent.indexOf('off') !== -1);
+    check('badge de statut « MCU ≠ mémoire »',
+      document.getElementById('codi6-badge').textContent.trim() === 'MCU ≠ mémoire',
+      document.getElementById('codi6-badge').textContent);
+    check('page sans débordement horizontal',
+      document.documentElement.scrollWidth <= 1440, document.documentElement.scrollWidth);
+  }
+
   const suites = { '1': suiteBase, save: suiteSave, save2: suiteSave2,
                    kraken: suiteKraken, 'kraken-empty': suiteKrakenEmpty,
                    'kraken-nodevice': suiteKrakenNodevice,
                    themes: suiteThemes, anim: suiteAnim, anim2: suiteAnim2,
                    timezone: suiteTimezone, codi6: suiteCodi6,
                    codi6b: suiteCodi6b, 'codi6-flashfail': suiteCodi6FlashFail,
+                   'codi6-pushfail': suiteCodi6PushFail,
+                   'codi6-mismatch': suiteCodi6Mismatch,
                    aura: suiteAura, aurab: suiteAurab };
 
   window.addEventListener('load', async () => {

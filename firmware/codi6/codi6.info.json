@@ -1,20 +1,20 @@
 {
   "firmware": "codi6",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "sha256": null,
   "built_at": null,
   "built": false,
-  "ram_bytes": 1400,
+  "ram_bytes": 1500,
   "flash_bytes": null,
   "estimates": {
-    "ram_bytes": 1400,
+    "ram_bytes": 1500,
     "ram_limit": 2048,
-    "ram_budget_pct": 68,
-    "flash_bytes": 12000,
+    "ram_budget_pct": 73.2,
+    "flash_bytes": 17816,
     "flash_limit": 32768,
-    "flash_budget_pct": 89
+    "flash_budget_pct": 54.4
   },
-  "source_sha256": "4e83ea34f51db32ae19636a467777ca53569818b276d9b994f69c907ff435308",
+  "source_sha256": "e27649948e6cd107ce807bcfed66f280512119cf318cb686fabb9e4937f58638",
   "source": "firmware/codi6/codi6.ino",
   "board": "arduino:avr:uno",
   "mcu": "ATmega328P",
@@ -30,6 +30,6 @@
   "max_total_leds": 192,
   "max_leds_per_channel": 90,
   "memory_model": "shared_quota",
-  "protocol_version": "1.0.0",
+  "protocol_version": "2.0.0",
   "note": "sha256/built_at/flash_bytes restent null : le firmware n'a pas ete compile dans cet environnement (ni arduino-cli ni avr-gcc). Voir firmware/codi6/README.md."
 }

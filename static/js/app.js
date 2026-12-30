@@ -1757,15 +1757,42 @@ function escapeHtml(str) {
    et la RÉFÉRENCE est la section `codi6` de GET /api/saved.
    ═══════════════════════════════════════════════════════════ */
 
-/** Effets du firmware — miroir de ballistix/config.py:CODI6_EFFECT_MODES. */
-const CODI6_EFFECTS = [
+/** Animations du firmware — miroir de ballistix/config.py:CODI6_ANIMS. */
+const CODI6_ANIMS = [
   { id: 'off', label: 'Éteint' },
   { id: 'static', label: 'Fixe' },
-  { id: 'rainbow', label: 'Arc-en-ciel' },
-  { id: 'breathe', label: 'Respiration' },
-  { id: 'chase', label: 'Chenillard' },
-  { id: 'fire', label: 'Feu' },
+  { id: 'pulse', label: 'Respiration' },
+  { id: 'incandescence', label: 'Incandescence' },
+  { id: 'scroll', label: 'Défilement' },
 ];
+/** Palettes — miroir de ballistix/config.py:CODI6_PALETTES. */
+const CODI6_PALETTES = [
+  { id: 'uni', label: 'Uni' },
+  { id: 'deux', label: 'Deux couleurs' },
+  { id: 'degrade', label: 'Dégradé' },
+  { id: 'arcenciel', label: 'Arc-en-ciel' },
+  { id: 'feu', label: 'Feu' },
+];
+const CODI6_DIRECTIONS = [
+  { id: 'fwd', label: 'Aller' },
+  { id: 'rev', label: 'Retour' },
+  { id: 'bounce', label: 'Aller-retour' },
+];
+/** Migration des anciens effets monolithiques → [anim, palette].
+ *  Miroir de ballistix/config.py:CODI6_LEGACY_EFFECTS et du firmware. */
+const CODI6_LEGACY_EFFECTS = {
+  off: ['off', 'uni'],
+  static: ['static', 'uni'],
+  rainbow: ['scroll', 'arcenciel'],
+  breathe: ['pulse', 'uni'],
+  chase: ['scroll', 'deux'],
+  fire: ['incandescence', 'uni'],
+};
+/** Palettes qui lisent DEUX couleurs (les autres n'en lisent qu'une,
+ *  `feu` aucune : ses arrêts sont dans le firmware). */
+const CODI6_TWO_COLOR_PALETTES = ['deux', 'degrade'];
+/** Palettes qui ignorent les couleurs choisies. */
+const CODI6_COLORLESS_PALETTES = ['feu'];
 const CODI6_CHANNELS = 6;
 const CODI6_LEDS_MAX_DEFAULT = 90;
 const CODI6_QUOTA_DEFAULT = 192;
@@ -1785,9 +1812,32 @@ let codi6ApplyTimer = null;
 let codi6FlashBusy = false;
 let codi6FlashTimer = null;
 
-function codi6EffectLabel(mode) {
-  const found = CODI6_EFFECTS.find((e) => e.id === mode);
-  return found ? found.label : String(mode || 'off');
+function codi6AnimLabel(id) {
+  const found = CODI6_ANIMS.find((e) => e.id === id);
+  return found ? found.label : String(id || 'off');
+}
+
+function codi6PaletteLabel(id) {
+  const found = CODI6_PALETTES.find((e) => e.id === id);
+  return found ? found.label : String(id || 'uni');
+}
+
+function codi6DirectionLabel(id) {
+  const found = CODI6_DIRECTIONS.find((e) => e.id === id);
+  return found ? found.label : String(id || 'fwd');
+}
+
+/** Avertissement (non bloquant) : combinaison sans effet visible. */
+function codi6CombinationNote(eff) {
+  const src = eff || {};
+  if (src.anim === 'off') return '';
+  if (src.palette === 'uni' && src.anim === 'scroll') {
+    return 'Palette unie × défilement : rien ne bouge à l\'écran (la couleur est la même sur toute la bande).';
+  }
+  if (CODI6_COLORLESS_PALETTES.indexOf(src.palette) !== -1) {
+    return 'La palette Feu a ses propres arrêts : les couleurs choisies sont ignorées.';
+  }
+  return '';
 }
 
 function codi6ClampInt(value, lo, hi, fallback) {
@@ -1825,6 +1875,44 @@ function codi6ErrorMessage(err) {
 }
 
 /**
+ * Normalise un effet CODI6 (miroir de config.normalize_codi6_effect) :
+ * `anim` × `palette`, deux couleurs, vitesse, luminosité, direction, depth.
+ * Un ancien `mode` est migré par CODI6_LEGACY_EFFECTS (idempotent).
+ * @param {Object} effect
+ * @returns {Object}
+ */
+function normalizeCodi6Effect(effect) {
+  const src = (effect && typeof effect === 'object') ? effect : {};
+  let anim = src.anim;
+  let palette = src.palette;
+  if (!CODI6_ANIMS.some((e) => e.id === anim)) {
+    const legacy = CODI6_LEGACY_EFFECTS[src.mode];
+    if (legacy) {
+      anim = legacy[0];
+      if (!CODI6_PALETTES.some((e) => e.id === palette)) palette = legacy[1];
+    } else {
+      anim = 'off';
+    }
+  }
+  if (!CODI6_PALETTES.some((e) => e.id === palette)) palette = 'uni';
+  const colors = (Array.isArray(src.colors) && src.colors.length)
+    ? [codi6Triplet(src.colors[0], [255, 80, 0]),
+      codi6Triplet(src.colors[1] || src.colors[0], [255, 0, 0])]
+    : [codi6Triplet(src.color, [255, 80, 0]),
+      codi6Triplet(src.color2, [255, 0, 0])];
+  return {
+    anim,
+    palette,
+    colors,
+    speed: codi6ClampInt(src.speed, 0, 100, 50),
+    brightness: codi6ClampInt(src.brightness, 0, 100, 60),
+    direction: CODI6_DIRECTIONS.some((d) => d.id === src.direction)
+      ? src.direction : 'fwd',
+    depth: codi6ClampInt(src.depth, 0, 100, 30),
+  };
+}
+
+/**
  * Normalise une section `codi6` pour un diff stable (mêmes règles que
  * ballistix/config.py:normalize_codi6 — 6 canaux, bornes, `wired: false`
  * ⇒ 0 LED, quota total partagé alloué canal par canal).
@@ -1847,20 +1935,12 @@ function normalizeCodi6Section(section) {
   const channels = [];
   for (let id = 1; id <= CODI6_CHANNELS; id++) {
     const ch = byId[id] || {};
-    const eff = (ch.effect && typeof ch.effect === 'object') ? ch.effect : {};
     const wired = ch.wired === undefined ? false : !!ch.wired;
     channels.push({
       id,
       wired,
       leds: wired ? codi6ClampInt(ch.leds, 0, maxLeds, 0) : 0,
-      effect: {
-        mode: CODI6_EFFECTS.some((e) => e.id === eff.mode) ? eff.mode : 'off',
-        color: codi6Triplet(eff.color, [255, 80, 0]),
-        color2: codi6Triplet(eff.color2, [255, 0, 0]),
-        speed: codi6ClampInt(eff.speed, 0, 100, 50),
-        brightness: codi6ClampInt(eff.brightness, 0, 100, 60),
-        direction: eff.direction === 'rev' ? 'rev' : 'fwd',
-      },
+      effect: normalizeCodi6Effect(ch.effect),
     });
   }
   // Quota PARTAGÉ : allocation séquentielle (miroir de config.apply_led_quota).
@@ -1887,9 +1967,21 @@ function codi6ChannelHTML(ch) {
   const ledsMax = codi6ClampInt((codi6Settings.device || {}).max_leds_per_channel,
     1, CODI6_LEDS_MAX_DEFAULT, CODI6_LEDS_MAX_DEFAULT);
   const off = ch.wired ? '' : ' disabled';
-  const options = CODI6_EFFECTS.map((e) =>
-    `<option value="${e.id}"${e.id === eff.mode ? ' selected' : ''}>${escapeHtml(e.label)}</option>`).join('');
+  const color = eff.colors && eff.colors[0] ? eff.colors[0] : [255, 80, 0];
+  const color2 = eff.colors && eff.colors[1] ? eff.colors[1] : [255, 0, 0];
+  const animOptions = CODI6_ANIMS.map((e) =>
+    `<option value="${e.id}"${e.id === eff.anim ? ' selected' : ''}>${escapeHtml(e.label)}</option>`).join('');
+  const paletteOptions = CODI6_PALETTES.map((e) =>
+    `<option value="${e.id}"${e.id === eff.palette ? ' selected' : ''}>${escapeHtml(e.label)}</option>`).join('');
+  const dirOptions = CODI6_DIRECTIONS.map((e) =>
+    `<option value="${e.id}"${e.id === eff.direction ? ' selected' : ''}>${escapeHtml(e.label)}</option>`).join('');
   const pin = ch.wired && ch.pin ? `D${ch.pin}` : 'libre';
+  const twoColors = CODI6_TWO_COLOR_PALETTES.indexOf(eff.palette) !== -1;
+  const noColors = CODI6_COLORLESS_PALETTES.indexOf(eff.palette) !== -1;
+  const isScroll = eff.anim === 'scroll';
+  const hasDepth = eff.anim === 'incandescence' || eff.anim === 'pulse'
+    || eff.anim === 'scroll';
+  const note = codi6CombinationNote(eff);
   return `
     <div class="codi6-ch${ch.wired ? '' : ' idle'}" data-channel="${id}">
       <div class="codi6-ch-head">
@@ -1909,28 +2001,33 @@ function codi6ChannelHTML(ch) {
                  aria-label="Nombre de LED du connecteur ${id}">
         </div>
         <div class="codi6-field">
-          <span>Effet</span>
-          <select class="codi6-select" id="${pref}-mode" data-ch="${id}"
-                  data-field="mode"${off} aria-label="Effet du connecteur ${id}">${options}</select>
+          <span>Animation</span>
+          <select class="codi6-select" id="${pref}-anim" data-ch="${id}"
+                  data-field="anim"${off} aria-label="Animation du connecteur ${id}">${animOptions}</select>
+        </div>
+        <div class="codi6-field">
+          <span>Palette</span>
+          <select class="codi6-select" id="${pref}-palette" data-ch="${id}"
+                  data-field="palette"${off} aria-label="Palette du connecteur ${id}">${paletteOptions}</select>
         </div>
       </div>
-      <div class="codi6-ch-row">
-        <div class="codi6-field">
+      <div class="codi6-ch-row codi6-colors-row${noColors ? ' hidden' : ''}" id="${pref}-colors-row">
+        <div class="codi6-field" id="${pref}-color-block">
           <span>Couleur</span>
           <div class="codi6-color-row">
             <input type="color" class="codi6-color" id="${pref}-color"
-                   value="${codi6RgbToHex(eff.color)}" data-ch="${id}" data-field="color"${off}
+                   value="${codi6RgbToHex(color)}" data-ch="${id}" data-field="color"${off}
                    aria-label="Couleur du connecteur ${id}">
-            <span class="codi6-hex" id="${pref}-color-hex">${codi6RgbToHex(eff.color)}</span>
+            <span class="codi6-hex" id="${pref}-color-hex">${codi6RgbToHex(color)}</span>
           </div>
         </div>
-        <div class="codi6-field">
-          <span>Couleur 2 (chenillard / feu)</span>
+        <div class="codi6-field${twoColors ? '' : ' hidden'}" id="${pref}-color2-block">
+          <span>Couleur 2</span>
           <div class="codi6-color-row">
             <input type="color" class="codi6-color" id="${pref}-color2"
-                   value="${codi6RgbToHex(eff.color2)}" data-ch="${id}" data-field="color2"${off}
+                   value="${codi6RgbToHex(color2)}" data-ch="${id}" data-field="color2"${off}
                    aria-label="Couleur secondaire du connecteur ${id}">
-            <span class="codi6-hex" id="${pref}-color2-hex">${codi6RgbToHex(eff.color2)}</span>
+            <span class="codi6-hex" id="${pref}-color2-hex">${codi6RgbToHex(color2)}</span>
           </div>
         </div>
       </div>
@@ -1939,7 +2036,7 @@ function codi6ChannelHTML(ch) {
         <input type="range" id="${pref}-speed" min="0" max="100" step="1"
                value="${codi6ClampInt(eff.speed, 0, 100, 50)}"
                data-ch="${id}" data-field="speed"${off}
-               aria-label="Vitesse de l'effet du connecteur ${id}">
+               aria-label="Vitesse de l'animation du connecteur ${id}">
       </div>
       <div class="slider-row">
         <label><span>Luminosité</span><b id="${pref}-bright-val">${codi6ClampInt(eff.brightness, 0, 100, 60)}</b></label>
@@ -1948,15 +2045,20 @@ function codi6ChannelHTML(ch) {
                data-ch="${id}" data-field="brightness"${off}
                aria-label="Luminosité du connecteur ${id}">
       </div>
+      <div class="slider-row${hasDepth ? '' : ' hidden'}" id="${pref}-depth-row">
+        <label><span id="${pref}-depth-label">Profondeur</span><b id="${pref}-depth-val">${codi6ClampInt(eff.depth, 0, 100, 30)}</b></label>
+        <input type="range" id="${pref}-depth" min="0" max="100" step="1"
+               value="${codi6ClampInt(eff.depth, 0, 100, 30)}"
+               data-ch="${id}" data-field="depth"${off}
+               aria-label="Profondeur du connecteur ${id}">
+      </div>
       <div class="codi6-ch-row">
-        <div class="codi6-field" style="max-width:150px;">
-          <span>Sens (chenillard)</span>
+        <div class="codi6-field${isScroll ? '' : ' hidden'}" id="${pref}-dir-block" style="max-width:170px;">
+          <span>Sens du défilement</span>
           <select class="codi6-select" id="${pref}-dir" data-ch="${id}"
-                  data-field="direction"${off} aria-label="Sens du chenillard, connecteur ${id}">
-            <option value="fwd"${eff.direction === 'rev' ? '' : ' selected'}>Aller</option>
-            <option value="rev"${eff.direction === 'rev' ? ' selected' : ''}>Retour</option>
-          </select>
+                  data-field="direction"${off} aria-label="Sens du défilement, connecteur ${id}">${dirOptions}</select>
         </div>
+        <div class="codi6-combo${note ? '' : ' hidden'}" id="${pref}-note">⚠ ${escapeHtml(note)}</div>
       </div>
     </div>`;
 }
@@ -2024,12 +2126,55 @@ function codi6UpdateDisplays() {
     if (speedVal) speedVal.textContent = String(codi6ClampInt(eff.speed, 0, 100, 50));
     const brightVal = document.getElementById(`codi6-ch-${id}-bright-val`);
     if (brightVal) brightVal.textContent = String(codi6ClampInt(eff.brightness, 0, 100, 60));
+    const depthVal = document.getElementById(`codi6-ch-${id}-depth-val`);
+    if (depthVal) depthVal.textContent = String(codi6ClampInt(eff.depth, 0, 100, 30));
+    const colors = eff.colors || [[0, 0, 0], [0, 0, 0]];
     const hex1 = document.getElementById(`codi6-ch-${id}-color-hex`);
-    if (hex1) hex1.textContent = codi6RgbToHex(eff.color);
+    if (hex1) hex1.textContent = codi6RgbToHex(colors[0]);
     const hex2 = document.getElementById(`codi6-ch-${id}-color2-hex`);
-    if (hex2) hex2.textContent = codi6RgbToHex(eff.color2);
+    if (hex2) hex2.textContent = codi6RgbToHex(colors[1]);
+    codi6ApplyConditionals(id, eff);
   });
   codi6RenderPreview();
+}
+
+/**
+ * Contrôles conditionnels d'un canal (le modèle se lit en deux axes) :
+ *   • deux couleurs seulement si la palette en lit deux ;
+ *   • aucune couleur si la palette a ses propres arrêts (`feu`) ;
+ *   • sens du défilement seulement en animation `scroll` ;
+ *   • profondeur si l'animation en a une (incandescence, respiration,
+ *     défilement) — sinon le curseur n'a aucun effet.
+ * Met aussi à jour le libellé de la profondeur et l'avertissement de
+ * combinaison sans effet visible (badge, jamais bloquant).
+ */
+function codi6ApplyConditionals(id, eff) {
+  const pref = `codi6-ch-${id}`;
+  const palette = eff.palette || 'uni';
+  const anim = eff.anim || 'off';
+  const twoColors = CODI6_TWO_COLOR_PALETTES.indexOf(palette) !== -1;
+  const noColors = CODI6_COLORLESS_PALETTES.indexOf(palette) !== -1;
+  const isScroll = anim === 'scroll';
+  const hasDepth = anim === 'incandescence' || anim === 'pulse' || isScroll;
+  const toggle = (suffix, visible) => {
+    const el = document.getElementById(`${pref}-${suffix}`);
+    if (el) el.classList.toggle('hidden', !visible);
+  };
+  toggle('colors-row', !noColors);
+  toggle('color-block', !noColors);
+  toggle('color2-block', twoColors && !noColors);
+  toggle('dir-block', isScroll);
+  toggle('depth-row', hasDepth);
+  const label = document.getElementById(`${pref}-depth-label`);
+  if (label) {
+    label.textContent = isScroll ? 'Traîne (profondeur)' : 'Luminosité minimale';
+  }
+  const note = codi6CombinationNote(eff);
+  const noteEl = document.getElementById(`${pref}-note`);
+  if (noteEl) {
+    noteEl.textContent = note ? '⚠ ' + note : '';
+    noteEl.classList.toggle('hidden', !note);
+  }
 }
 
 /* ── Aperçu canvas (100 % client, aucun PNG serveur) ───────── */
@@ -2043,39 +2188,81 @@ function codi6HsvToRgb(h, s, v) {
   return [(seg[0] + m) * 255, (seg[1] + m) * 255, (seg[2] + m) * 255];
 }
 
-/** Couleur d'une LED pour l'aperçu (même esprit que effects.h). */
+/** Arrêts de la palette « feu » — miroir de effects.h (CODI6_FIRE_STOPS). */
+const CODI6_FIRE_STOPS = [
+  [0, 0, 0], [110, 0, 0], [220, 40, 0], [255, 150, 20], [255, 250, 180],
+];
+
+/** P(u) — miroir de fxPalette() côté firmware ; u ∈ 0..1. */
+function codi6PaletteColor(eff, u) {
+  const colors = eff.colors || [[255, 80, 0], [255, 0, 0]];
+  const c1 = colors[0] || [255, 80, 0];
+  const c2 = colors[1] || [255, 0, 0];
+  switch (eff.palette) {
+    case 'deux':
+      return u < 0.5 ? c1 : c2;
+    case 'degrade':
+      return [0, 1, 2].map((i) => c1[i] + (c2[i] - c1[i]) * u);
+    case 'arcenciel':
+      return codi6HsvToRgb((((c1[0] / 255) + u) % 1) * 360, 1, 1);
+    case 'feu': {
+      const pos = Math.max(0, Math.min(0.9999, u)) * (CODI6_FIRE_STOPS.length - 1);
+      const seg = Math.floor(pos);
+      const frac = pos - seg;
+      const a = CODI6_FIRE_STOPS[seg];
+      const b = CODI6_FIRE_STOPS[Math.min(seg + 1, CODI6_FIRE_STOPS.length - 1)];
+      return [0, 1, 2].map((i) => a[i] + (b[i] - a[i]) * frac);
+    }
+    case 'uni':
+    default:
+      return c1;
+  }
+}
+
+/** Hash déterministe (index, canal, sel) → 0..1 — miroir de fxHash(). */
+function codi6Hash01(index, chId, salt) {
+  let h = ((index * 0x9E37) ^ (chId * 0x1F3D) ^ (salt * 0x7B1F)) + (index << 5);
+  h &= 0xFFFF;
+  h = (h ^ (h >> 7)) & 0xFFFF;
+  h = (h * 0x2545) & 0xFFFF;
+  h = (h ^ (h >> 9)) & 0xFFFF;
+  return (h & 0xFF) / 255;
+}
+
+/** Couleur d'une LED pour l'aperçu (miroir du modèle palette × animation). */
 function codi6LedColor(ch, index, count) {
   const eff = ch.effect || {};
   const bright = codi6ClampInt(eff.brightness, 0, 100, 60) / 100;
-  const c1 = codi6Triplet(eff.color, [255, 80, 0]);
-  const c2 = codi6Triplet(eff.color2, [255, 0, 0]);
-  const t = count > 0 ? index / count : 0;
-  let rgb;
-  switch (eff.mode) {
-    case 'static':
-      rgb = c1;
-      break;
-    case 'rainbow':
-      rgb = codi6HsvToRgb((t * 360) % 360, 1, 1);
-      break;
-    case 'breathe': {
-      const wave = 0.35 + 0.65 * Math.abs(Math.sin(index * 0.35 + 0.6));
-      rgb = c1.map((v) => v * wave);
-      break;
-    }
-    case 'chase':
-      rgb = (index % 2 === 0) ? c1 : c2;
-      break;
-    case 'fire': {
-      const jitter = 0.65 + 0.35 * Math.abs(Math.sin(index * 1.7));
-      rgb = c1.map((v, i) => (v * (1 - t) + c2[i] * t) * jitter);
-      break;
-    }
-    case 'off':
-    default:
-      rgb = [0, 0, 0];
+  const depth = codi6ClampInt(eff.depth, 0, 100, 30) / 100;
+  const anim = eff.anim || 'off';
+  if (anim === 'off') return [0, 0, 0];
+  const u = count > 1 ? index / (count - 1) : 0;
+  // Phase figée (l'aperçu est une photo, pas une animation) : on montre
+  // le motif tel qu'il apparaît à un instant donné.
+  let du = 0;
+  if (anim === 'scroll') {
+    du = eff.direction === 'rev' ? -0.35 : 0.35;
   }
-  return rgb.map((v) => Math.round(Math.max(0, Math.min(255, v * bright))));
+  const v = ((u - du) % 1 + 1) % 1;
+  let a = 1;
+  if (anim === 'pulse') {
+    a = depth + (1 - depth) * 0.85;
+  } else if (anim === 'incandescence') {
+    const t = 0.37;
+    const h1 = codi6Hash01(index, Number(ch.id), 0x11);
+    const h2 = codi6Hash01(index, Number(ch.id), 0x53);
+    const h3 = codi6Hash01(index, Number(ch.id), 0x9B);
+    const w1 = 0.5 + 0.5 * Math.sin(2 * Math.PI * (t + h1));
+    const w2 = 0.5 + 0.5 * Math.sin(2 * Math.PI * (2 * t + h2));
+    let m = (w1 + w2) / 2;
+    const flicker = 0.5 + 0.5 * Math.sin(2 * Math.PI * (0.5 + h3));
+    m = m * 0.8 + flicker * 0.2;
+    a = depth + (1 - depth) * m;
+  } else if (anim === 'scroll') {
+    a = 1 - depth * v;          // traîne : la queue s'éteint avec depth
+  }
+  const color = codi6PaletteColor(eff, v);
+  return color.map((c) => Math.round(Math.max(0, Math.min(255, c * a * bright))));
 }
 
 function codi6RenderPreview() {
@@ -2146,6 +2333,24 @@ function codi6RenderStatus() {
       <span class="codi6-stat-value">${escapeHtml(link)}</span></div>
     <div class="codi6-stat"><span class="codi6-stat-label">Firmware actif</span>
       <span class="codi6-stat-value">${st.firmware ? escapeHtml('v' + st.firmware) : '—'}</span></div>`];
+  // Readback `STATE` : l'état RÉEL du boîtier, comparé à la mémoire du daemon.
+  const mcu = Array.isArray(st.mcu_channels) ? st.mcu_channels : null;
+  const mismatch = Array.isArray(st.mcu_mismatch) ? st.mcu_mismatch : [];
+  if (st.legacy_firmware) {
+    rows.push(`<div class="codi6-status-note" style="color: var(--warn, #f0b429);">⚠ ${escapeHtml(String(st.firmware_note || 'firmware 1.x : modèle d\'effets simplifié'))}</div>`);
+  }
+  if (mcu && mcu.length) {
+    const summary = mcu.map((c) => `${c.id}: ${c.leds} LED ${c.anim}${c.palette ? '/' + c.palette : ''}`).join(' · ');
+    if (mismatch.length) {
+      rows.push(`<div class="codi6-status-error">⚠ <strong>MCU ≠ mémoire</strong> —
+        canal${mismatch.length > 1 ? 'x' : ''} ${escapeHtml(mismatch.join(', '))} divergent${mismatch.length > 1 ? 's' : ''}
+        (réémis à la prochaine poussée).<br><span class="hint">État lu sur le boîtier : ${escapeHtml(summary)}</span></div>`);
+    } else {
+      rows.push(`<div class="codi6-status-note" style="color: var(--ok);">✓ État du boîtier conforme (readback <code>STATE</code>)</div>`);
+    }
+  } else if (st.connected) {
+    rows.push('<div class="codi6-status-note">Readback <code>STATE</code> pas encore effectué.</div>');
+  }
   if (!st.available) {
     rows.push(`<div class="codi6-status-error">⚠ <strong>pyserial n'est pas installé</strong> — le
       boîtier ne peut pas être piloté.<br><code>pip install "pyserial>=3.5"</code></div>`);
@@ -2164,6 +2369,7 @@ function codi6RenderStatus() {
   el.innerHTML = rows.join('');
   if (badge) {
     if (!st.available) { badge.textContent = 'pyserial manquant'; badge.className = 'badge err'; }
+    else if (mismatch.length) { badge.textContent = 'MCU ≠ mémoire'; badge.className = 'badge err'; }
     else if (st.connected) { badge.textContent = 'Connecté'; badge.className = 'badge ok'; }
     else if (st.detected) { badge.textContent = 'Détecté'; badge.className = 'badge'; }
     else { badge.textContent = 'Non détecté'; badge.className = 'badge err'; }
@@ -2267,22 +2473,36 @@ async function codi6Flash() {
   if (progress) progress.classList.add('hidden');
   if (fill) fill.style.width = '0%';
   const elapsed = ((Date.now() - started) / 1000).toFixed(1);
-  if (data && data.ok) {
+  // Reconnexion post-flash : le daemon renvoie {ok, connected, error, sent}.
+  // Un `error` non vide veut dire « port rouvert mais état NON ré-appliqué »
+  // (ERR du MCU, ACK manquant) : on l'affiche au lieu d'un « ré-appliqué »
+  // mensonger.
+  const reconnect = (data && data.reconnect && typeof data.reconnect === 'object')
+    ? data.reconnect : {};
+  const reconnectError = reconnect.error ? String(reconnect.error) : '';
+  const pushed = Array.isArray(reconnect.sent) ? reconnect.sent.length : 0;
+  if (data && data.ok && !reconnectError) {
     const fw = codi6Firmware || {};
     codi6RenderFlashResult('ok',
       `✅ <b>${escapeHtml(data.message || 'Firmware installé')}</b><br>`
       + `Durée ${escapeHtml(String(data.duration_s !== undefined ? data.duration_s : elapsed))} s`
       + (fw.sha256 ? ` · SHA-256 <code>${escapeHtml(String(fw.sha256).slice(0, 16))}…</code>` : '')
       + (data.port ? ` · port <code>${escapeHtml(String(data.port))}</code>` : '')
-      + '<br>Le port série a été rouvert et l\'état courant ré-appliqué.');
+      + `<br>Le port série a été rouvert et l'état courant ré-appliqué`
+      + (pushed ? ` (${pushed} ligne(s) acquittée(s))` : '') + '.');
     toast('💾 ' + (data.message || 'Firmware installé'), 'success');
   } else {
     const message = err ? codi6ErrorMessage(err)
       : String((data && (data.message || data.error)) || 'flash impossible');
     const flashed = !!(data && data.flashed);
+    const flashedTitle = (reconnect.ok === false)
+      ? 'Firmware écrit, mais le boîtier n\'a pas répondu'
+      : 'Firmware écrit, mais l\'état n\'a pas été ré-appliqué';
     codi6RenderFlashResult('err',
-      `❌ <b>${flashed ? 'Firmware écrit, mais le boîtier n\'a pas répondu'
+      `❌ <b>${flashed ? flashedTitle
         : 'Flash impossible'}</b><br>${escapeHtml(message)}`
+      + (reconnectError
+        ? `<br>Reconnexion : <code>${escapeHtml(reconnectError)}</code>` : '')
       + (data && data.duration_s !== undefined
         ? `<br>Durée ${escapeHtml(String(data.duration_s))} s` : '')
       + (data && data.hex ? `<br>Binaire : <code>${escapeHtml(String(data.hex))}</code>` : ''));
@@ -2397,6 +2617,9 @@ function codi6SetChannelField(chId, field, value) {
   const ch = codi6ChannelById(chId);
   if (!ch) return;
   const eff = ch.effect || (ch.effect = {});
+  if (!Array.isArray(eff.colors)) {
+    eff.colors = [[255, 80, 0], [255, 0, 0]];
+  }
   const maxLeds = codi6ClampInt((codi6Settings.device || {}).max_leds_per_channel,
     1, CODI6_LEDS_MAX_DEFAULT, CODI6_LEDS_MAX_DEFAULT);
   switch (field) {
@@ -2404,17 +2627,20 @@ function codi6SetChannelField(chId, field, value) {
       ch.leds = ch.wired ? codi6ClampInt(value, 0, maxLeds, 0) : 0;
       codi6ApplyQuotaLocal();
       break;
-    case 'mode':
-      eff.mode = CODI6_EFFECTS.some((e) => e.id === value) ? value : 'off';
+    case 'anim':
+      eff.anim = CODI6_ANIMS.some((e) => e.id === value) ? value : 'off';
+      break;
+    case 'palette':
+      eff.palette = CODI6_PALETTES.some((e) => e.id === value) ? value : 'uni';
       break;
     case 'color': {
       const rgb = codi6HexToRgb(value);
-      if (rgb) eff.color = rgb;
+      if (rgb) eff.colors[0] = rgb;
       break;
     }
     case 'color2': {
       const rgb = codi6HexToRgb(value);
-      if (rgb) eff.color2 = rgb;
+      if (rgb) eff.colors[1] = rgb;
       break;
     }
     case 'speed':
@@ -2423,8 +2649,12 @@ function codi6SetChannelField(chId, field, value) {
     case 'brightness':
       eff.brightness = codi6ClampInt(value, 0, 100, eff.brightness ?? 60);
       break;
+    case 'depth':
+      eff.depth = codi6ClampInt(value, 0, 100, eff.depth ?? 30);
+      break;
     case 'direction':
-      eff.direction = value === 'rev' ? 'rev' : 'fwd';
+      eff.direction = CODI6_DIRECTIONS.some((d) => d.id === value)
+        ? value : 'fwd';
       break;
     default:
       break;
@@ -3322,17 +3552,21 @@ function computeDirtyItems() {
       if (refCh.leds !== curCh.leds) {
         items.push(`${label} : longueur ${refCh.leds} → ${curCh.leds}`);
       }
-      if (refCh.effect.mode !== curCh.effect.mode) {
-        items.push(`${label} : effet ${codi6EffectLabel(refCh.effect.mode)} → `
-          + `${codi6EffectLabel(curCh.effect.mode)}`);
+      if (refCh.effect.anim !== curCh.effect.anim) {
+        items.push(`${label} : animation ${codi6AnimLabel(refCh.effect.anim)} → `
+          + `${codi6AnimLabel(curCh.effect.anim)}`);
       }
-      if (!sameColor(refCh.effect.color, curCh.effect.color)) {
-        items.push(`${label} : couleur ${codi6RgbToHex(refCh.effect.color)} → `
-          + `${codi6RgbToHex(curCh.effect.color)}`);
+      if (refCh.effect.palette !== curCh.effect.palette) {
+        items.push(`${label} : palette ${codi6PaletteLabel(refCh.effect.palette)} → `
+          + `${codi6PaletteLabel(curCh.effect.palette)}`);
       }
-      if (!sameColor(refCh.effect.color2, curCh.effect.color2)) {
-        items.push(`${label} : couleur 2 ${codi6RgbToHex(refCh.effect.color2)} → `
-          + `${codi6RgbToHex(curCh.effect.color2)}`);
+      if (!sameColor(refCh.effect.colors[0], curCh.effect.colors[0])) {
+        items.push(`${label} : couleur ${codi6RgbToHex(refCh.effect.colors[0])} → `
+          + `${codi6RgbToHex(curCh.effect.colors[0])}`);
+      }
+      if (!sameColor(refCh.effect.colors[1], curCh.effect.colors[1])) {
+        items.push(`${label} : couleur 2 ${codi6RgbToHex(refCh.effect.colors[1])} → `
+          + `${codi6RgbToHex(curCh.effect.colors[1])}`);
       }
       if (refCh.effect.speed !== curCh.effect.speed) {
         items.push(`${label} : vitesse ${refCh.effect.speed} → ${curCh.effect.speed}`);
@@ -3341,10 +3575,13 @@ function computeDirtyItems() {
         items.push(`${label} : luminosité ${refCh.effect.brightness} → `
           + `${curCh.effect.brightness}`);
       }
+      if (refCh.effect.depth !== curCh.effect.depth) {
+        items.push(`${label} : profondeur ${refCh.effect.depth} → `
+          + `${curCh.effect.depth}`);
+      }
       if (refCh.effect.direction !== curCh.effect.direction) {
-        const dirLabel = (d) => (d === 'rev' ? 'retour' : 'aller');
-        items.push(`${label} : sens ${dirLabel(refCh.effect.direction)} → `
-          + `${dirLabel(curCh.effect.direction)}`);
+        items.push(`${label} : sens ${codi6DirectionLabel(refCh.effect.direction)} → `
+          + `${codi6DirectionLabel(curCh.effect.direction)}`);
       }
     });
   }

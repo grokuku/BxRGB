@@ -43,19 +43,35 @@ from ballistix import codi6, config, kraken, server
 # ═══════════════════════════════════════════════════════════════
 
 class FakePort:
-    """Port série factice qui répond comme le firmware CODI6.
+    """Port série factice qui répond comme le firmware CODI6 2.0.0.
 
-    ``replies`` permet de forcer la réponse à une commande précise
-    (``{"PING": "ERR BAD_VALUE"}``), ``silent`` simule un MCU muet.
+    Il tient un ÉTAT RÉEL (``self.state``, comme ``channels[]`` côté MCU) mis
+    à jour par les commandes reçues, et répond à ``STATE`` avec cet état :
+    c'est ce qui rend le readback testable pour de vrai (un canal resté
+    « noir » côté MCU est un canal dont l'état diverge).
+
+    ``replies`` force la réponse à une commande précise
+    (``{"PING": "ERR BAD_VALUE"}``), ``silent`` simule un MCU muet et
+    ``version`` la version annoncée (``1.0.0`` = modèle d'effets 1.x).
     """
 
-    def __init__(self, replies=None, silent=False):
+    def __init__(self, replies=None, silent=False, version="2.0.0"):
         self.replies = dict(replies or {})
         self.silent = silent
+        self.version = version
         self.written = []
         self.closed = False
         self.in_waiting = 0
         self._buffer = b""
+        self.fps = 25
+        # état réel du « MCU » (stateDefaults() du firmware)
+        self.state = {
+            ch: {"leds": 18 if ch <= 4 else 0, "anim": "off",
+                 "palette": "uni", "colors": [[255, 80, 0], [255, 0, 0]],
+                 "speed": 50, "brightness": 60, "direction": "fwd",
+                 "depth": 30}
+            for ch in range(1, 7)
+        }
 
     # ── API pyserial minimale ────────────────────────────────────
     def write(self, data):
@@ -78,28 +94,81 @@ class FakePort:
         self.closed = True
 
     # ── Firmware simulé ──────────────────────────────────────────
-    @staticmethod
-    def _firmware(line):
-        """Réponses du firmware (firmware/codi6/codi6.ino)."""
+    def state_line(self):
+        """Ligne ``STATE`` v2 construite depuis l'état réel simulé."""
+        parts = []
+        for ch in range(1, 7):
+            s = self.state[ch]
+            parts.append(
+                "%d:%d,%s,%s,%d,%d,%d,%d,%d,%d,%d,%d,%s,%d" % (
+                    ch, s["leds"], s["anim"], s["palette"],
+                    s["colors"][0][0], s["colors"][0][1], s["colors"][0][2],
+                    s["colors"][1][0], s["colors"][1][1], s["colors"][1][2],
+                    s["speed"], s["brightness"], s["direction"], s["depth"]))
+        return "STATE %s;FPS=%d" % (";".join(parts), self.fps)
+
+    def _firmware(self, line):
+        """Réponses du firmware (firmware/codi6/codi6.ino, version 2.0.0)."""
         upper = line.upper()
         if upper == "PING":
             return "PONG 1"
         if upper == "VERSION":
-            return "VERSION 1.0.0"
+            return "VERSION %s" % self.version
         if upper == "STATE":
-            return "STATE 1:18,fire,255,80,0,50,60;FPS=25"
+            return self.state_line()
         if upper in ("APPLY", "SAVE"):
             return f"OK {upper}"
         if upper.startswith("GLOBAL FPS "):
+            try:
+                self.fps = int(upper.split()[-1])
+            except ValueError:
+                return "ERR BAD_VALUE"
             return upper.replace("GLOBAL FPS", "OK GLOBAL FPS")
         if upper.startswith("CH "):
             parts = upper.split()
             if len(parts) == 4 and parts[2] in ("LEDS", "SPEED", "BRIGHT",
-                                                "MODE", "DIR"):
+                                                "DEPTH", "ANIM", "PALETTE",
+                                                "DIR"):
+                self._apply(parts)
                 return " ".join(["OK", "CH", parts[1], parts[2], parts[3]])
-            if len(parts) == 4 and parts[2] in ("COLOR", "COLOR2"):
+            if len(parts) == 4 and parts[2] in ("COLOR", "COLOR2",
+                                                "MODE"):
+                self._apply(parts)
                 return " ".join(["OK", "CH", parts[1], parts[2]])
         return "ERR UNKNOWN_CMD"
+
+    ANIMS = ("off", "static", "pulse", "incandescence", "scroll")
+    PALETTES = ("uni", "deux", "degrade", "arcenciel", "feu")
+    LEGACY = {"off": ("off", "uni"), "static": ("static", "uni"),
+              "rainbow": ("scroll", "arcenciel"), "breathe": ("pulse", "uni"),
+              "chase": ("scroll", "deux"), "fire": ("incandescence", "uni")}
+
+    def _apply(self, parts):
+        """Met à jour l'état simulé comme le firmware (best effort)."""
+        ch = int(parts[1])
+        field, value = parts[2], parts[3]
+        target = self.state[ch]
+        if field == "LEDS":
+            target["leds"] = int(value)
+        elif field == "SPEED":
+            target["speed"] = int(value)
+        elif field == "BRIGHT":
+            target["brightness"] = int(value)
+        elif field == "DEPTH":
+            target["depth"] = int(value)
+        elif field == "DIR":
+            target["direction"] = value.lower()
+        elif field == "ANIM":
+            target["anim"] = value.lower()
+        elif field == "PALETTE":
+            target["palette"] = value.lower()
+        elif field in ("COLOR", "COLOR2"):
+            index = 0 if field == "COLOR" else 1
+            target["colors"][index] = [int(p) for p in value.split(",")]
+        elif field == "MODE":
+            anim, palette = self.LEGACY.get(value.lower(), ("off", "uni"))
+            target["anim"] = anim
+            target["palette"] = palette
 
 
 class FakePortInfo:
@@ -263,6 +332,27 @@ def test_detect_config_port_override(monkeypatch, cfgdir, with_pyserial):
     assert detect["devices"][0]["device"] == "/dev/ttyUSB0"
 
 
+def test_detect_config_port_without_bus_device_is_still_detected(
+        monkeypatch, cfgdir, with_pyserial):
+    """C6 : un port imposé par config.json COMPTE comme détecté.
+
+    Avant : ``detected`` valait False quand l'énumération était vide alors
+    que la config donnait un port — l'UI annonçait « aucun CODI6 détecté »
+    alors qu'on savait quoi ouvrir.
+    """
+    monkeypatch.setattr(codi6, "_by_id_ports", lambda: [])
+    cfg = config.load()
+    cfg["codi6"]["port"] = "/dev/ttyUSB7"
+    config.save(cfg)
+
+    detect = codi6.codi6_detect()
+    assert detect["port"] == "/dev/ttyUSB7"
+    assert detect["port_source"] == "config"
+    assert detect["detected"] is True
+    assert detect["devices"] == []
+    assert detect["error"] is None
+
+
 def test_detect_by_id_glob_fallback(monkeypatch, cfgdir, with_pyserial):
     """Énumération muette mais nom udev stable présent → repli by-id."""
     monkeypatch.setattr(codi6, "_by_id_ports",
@@ -311,7 +401,14 @@ def test_normalize_defaults_six_channels():
     assert [ch["wired"] for ch in section["channels"]] == [
         True, True, True, True, False, False]
     assert [ch["leds"] for ch in section["channels"]] == [18, 18, 18, 18, 0, 0]
-    assert section["channels"][0]["effect"]["mode"] == "fire"
+    # Modèle « palette × animation » : les 4 canaux câblés par défaut
+    assert section["channels"][0]["effect"]["anim"] == "incandescence"
+    assert section["channels"][0]["effect"]["palette"] == "uni"
+    assert section["channels"][0]["effect"]["depth"] == 30
+    assert section["channels"][0]["effect"]["colors"] == [[255, 80, 0],
+                                                           [255, 0, 0]]
+    assert "mode" not in section["channels"][0]["effect"]
+    assert section["channels"][4]["effect"]["anim"] == "off"
     assert section["device"] == {"max_channels": 6,
                                  "max_total_leds": 192,
                                  "max_leds_per_channel": 90,
@@ -347,12 +444,14 @@ def test_normalize_bounds():
     ch1 = section["channels"][0]
     assert ch1["leds"] == 90                     # borne d'UN canal
     assert ch1["pin"] == 6                       # broche par défaut du canal 1
-    assert ch1["effect"]["mode"] == "off"        # mode inconnu
-    assert ch1["effect"]["color"] == [255, 0, 3]
-    assert ch1["effect"]["color2"] == [0, 0, 0]  # forme invalide → noir
+    assert ch1["effect"]["anim"] == "off"        # mode legacy inconnu
+    assert ch1["effect"]["palette"] == "uni"
+    assert ch1["effect"]["colors"][0] == [255, 0, 3]
+    assert ch1["effect"]["colors"][1] == [0, 0, 0]  # forme invalide → noir
     assert ch1["effect"]["speed"] == 100
     assert ch1["effect"]["brightness"] == 0
     assert ch1["effect"]["direction"] == "fwd"
+    assert ch1["effect"]["depth"] == 30
 
     ch2 = section["channels"][1]
     assert ch2["wired"] is False
@@ -437,12 +536,35 @@ def test_config_load_normalizes_codi6_section(cfgdir):
 def test_save_codi6_roundtrip(cfgdir):
     section = config.normalize_codi6({})
     section["channels"][3]["leds"] = 36
-    section["channels"][0]["effect"]["mode"] = "chase"
+    section["channels"][0]["effect"]["anim"] = "scroll"
+    section["channels"][0]["effect"]["palette"] = "deux"
     saved = config.save_codi6(section)
     assert saved["channels"][3]["leds"] == 36
     reloaded = config.load()["codi6"]
     assert reloaded["channels"][3]["leds"] == 36
-    assert reloaded["channels"][0]["effect"]["mode"] == "chase"
+    assert reloaded["channels"][0]["effect"]["anim"] == "scroll"
+    assert reloaded["channels"][0]["effect"]["palette"] == "deux"
+
+
+def test_legacy_mode_is_migrated_to_anim_times_palette():
+    """Table de migration `mode` → (anim, palette) — miroir firmware/front."""
+    table = config.CODI6_LEGACY_EFFECTS
+    assert table["off"] == ("off", "uni")
+    assert table["static"] == ("static", "uni")
+    assert table["rainbow"] == ("scroll", "arcenciel")
+    assert table["breathe"] == ("pulse", "uni")
+    assert table["chase"] == ("scroll", "deux")
+    assert table["fire"] == ("incandescence", "uni")
+    for mode, (anim, palette) in table.items():
+        migrated = config.normalize_codi6_effect({
+            "mode": mode, "color": [1, 2, 3], "color2": [4, 5, 6],
+            "speed": 20, "brightness": 40, "direction": "rev"})
+        assert migrated["anim"] == anim
+        assert migrated["palette"] == palette
+        assert migrated["colors"] == [[1, 2, 3], [4, 5, 6]]
+        assert "mode" not in migrated          # jamais ré-émis
+        # IDEMPOTENT : repasser la sortie dans normalize ne change rien
+        assert config.normalize_codi6_effect(migrated) == migrated
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -495,33 +617,64 @@ def test_send_write_error_is_reported(monkeypatch, attached):
 
 
 def test_push_channel_encoding(monkeypatch, attached):
-    """Les 7 lignes du protocole sont produites avec la bonne syntaxe."""
+    """Protocole 2.0.0 : ANIM / PALETTE / DEPTH à la place de MODE."""
     monkeypatch.setattr(codi6, "ACK_TIMEOUT", 0.05)
-    # état mémoire : canal 1 en « fire » (défaut)
+    # état mémoire : canal 1 en « incandescence × uni » (défaut)
     result = codi6.codi6_push_channel(1, {
         "leds": 24,
-        "effect": {"mode": "chase", "color": [1, 2, 3],
-                   "color2": [4, 5, 6], "speed": 77, "brightness": 33,
-                   "direction": "rev"},
+        "effect": {"anim": "scroll", "palette": "degrade",
+                   "colors": [[1, 2, 3], [4, 5, 6]],
+                   "speed": 77, "brightness": 33, "direction": "bounce",
+                   "depth": 45},
     })
     assert result["ok"] is True
     assert result["sent"] == [
         "CH 1 LEDS 24",
-        "CH 1 MODE chase",
+        "CH 1 ANIM scroll",
+        "CH 1 PALETTE degrade",
         "CH 1 COLOR 1,2,3",
         "CH 1 COLOR2 4,5,6",
         "CH 1 SPEED 77",
         "CH 1 BRIGHT 33",
-        "CH 1 DIR rev",
+        "CH 1 DIR bounce",
+        "CH 1 DEPTH 45",
     ]
+    # Aucune commande MODE (alias legacy) sur un firmware 2.x
+    assert not any(" MODE " in line for line in result["sent"])
+
+
+def test_push_channel_legacy_firmware_uses_mode(monkeypatch, attached):
+    """Firmware 1.x : un seul `CH n MODE <mode>` dérivé du couple."""
+    monkeypatch.setattr(codi6, "ACK_TIMEOUT", 0.05)
+    monkeypatch.setattr(codi6, "_firmware_version", "1.0.0")
+    result = codi6.codi6_push_channel(1, {
+        "leds": 24,
+        "effect": {"anim": "scroll", "palette": "arcenciel",
+                   "colors": [[1, 2, 3], [4, 5, 6]],
+                   "speed": 77, "brightness": 33, "direction": "bounce",
+                   "depth": 45},
+    })
+    assert result["ok"] is True
+    assert result["sent"] == [
+        "CH 1 LEDS 24",
+        "CH 1 MODE rainbow",          # migration inverse
+        "CH 1 COLOR 1,2,3",
+        "CH 1 COLOR2 4,5,6",
+        "CH 1 SPEED 77",
+        "CH 1 BRIGHT 33",
+        "CH 1 DIR fwd",               # `bounce` inconnu du 1.x
+    ]
+    assert not any("ANIM" in line or "PALETTE" in line or "DEPTH" in line
+                   for line in result["sent"])
 
 
 def test_push_channel_only_sends_differences(monkeypatch, attached):
     """Deuxième poussée identique → aucune ligne sur le fil."""
     monkeypatch.setattr(codi6, "ACK_TIMEOUT", 0.05)
-    payload = {"effect": {"mode": "static", "color": [10, 20, 30]}}
+    payload = {"effect": {"anim": "static", "colors": [[10, 20, 30],
+                                                           [255, 0, 0]]}}
     first = codi6.codi6_push_channel(2, payload)
-    assert first["sent"] == ["CH 2 MODE static", "CH 2 COLOR 10,20,30"]
+    assert first["sent"] == ["CH 2 ANIM static", "CH 2 COLOR 10,20,30"]
     sent_before = len(attached.written)
 
     second = codi6.codi6_push_channel(2, payload)
@@ -549,9 +702,9 @@ def test_push_channel_six_channels_supported(monkeypatch, attached):
     """Les connecteurs 5 et 6 existent aussi côté firmware (broches 10/11)."""
     monkeypatch.setattr(codi6, "ACK_TIMEOUT", 0.05)
     result = codi6.codi6_push_channel(5, {"wired": True, "leds": 12,
-                                         "effect": {"mode": "static"}})
+                                         "effect": {"anim": "static"}})
     assert result["ok"] is True
-    assert result["sent"] == ["CH 5 LEDS 12", "CH 5 MODE static"]
+    assert result["sent"] == ["CH 5 LEDS 12", "CH 5 ANIM static"]
 
     result6 = codi6.codi6_push_channel(6, {"wired": True, "leds": 6})
     assert result6["sent"] == ["CH 6 LEDS 6"]
@@ -599,23 +752,25 @@ def test_push_channel_refuses_over_quota_length(monkeypatch, attached):
 def test_push_channel_keeps_memory_on_error(monkeypatch, attached):
     """Un ERR ne doit PAS aligner l'état mémoire sur la valeur refusée."""
     monkeypatch.setattr(codi6, "ACK_TIMEOUT", 0.05)
-    attached.replies["CH 1 MODE chase"] = "ERR BAD_VALUE"
-    before = codi6.codi6_get_settings()["channels"][0]["effect"]["mode"]
+    attached.replies["CH 1 ANIM scroll"] = "ERR BAD_VALUE"
+    before = codi6.codi6_get_settings()["channels"][0]["effect"]["anim"]
 
-    result = codi6.codi6_push_channel(1, {"effect": {"mode": "chase"}})
+    result = codi6.codi6_push_channel(1, {"effect": {"anim": "scroll"}})
     assert result["ok"] is False
-    assert codi6.codi6_get_settings()["channels"][0]["effect"]["mode"] == before
+    assert codi6.codi6_get_settings()["channels"][0]["effect"]["anim"] == before
 
 
 def test_apply_state_sends_fps_and_only_board_channels(monkeypatch, attached):
     monkeypatch.setattr(codi6, "ACK_TIMEOUT", 0.05)
     section = codi6.codi6_get_settings()
     section["device"]["fps"] = 40
-    section["channels"][0]["effect"]["mode"] = "rainbow"
+    section["channels"][0]["effect"]["anim"] = "scroll"
+    section["channels"][0]["effect"]["palette"] = "arcenciel"
     result = codi6.codi6_apply_state(section)
 
     assert result["ok"] is True
-    assert result["sent"] == ["GLOBAL FPS 40", "CH 1 MODE rainbow"]
+    assert result["sent"] == ["GLOBAL FPS 40", "CH 1 ANIM scroll",
+                              "CH 1 PALETTE arcenciel"]
     # deuxième application : plus rien à envoyer
     assert codi6.codi6_apply_state(section)["unchanged"] is True
 
@@ -626,10 +781,69 @@ def test_apply_state_force_sends_everything(monkeypatch, attached):
     assert result["ok"] is True
     assert result["sent"][0] == "GLOBAL FPS 25"
     assert "CH 1 LEDS 18" in result["sent"]
-    assert "CH 4 MODE fire" in result["sent"]
+    assert "CH 4 ANIM incandescence" in result["sent"]
+    assert "CH 4 PALETTE uni" in result["sent"]
+    assert "CH 4 DEPTH 30" in result["sent"]
     # les connecteurs libres (0 LED, mode off) ne produisent aucune ligne
     assert not any(line.startswith("CH 5") for line in result["sent"])
     assert not any(line.startswith("CH 6") for line in result["sent"])
+
+
+def test_apply_state_nothing_to_push_is_distinct_from_a_push(
+        monkeypatch, attached):
+    """C4 : « rien à envoyer » porte un marqueur distinct.
+
+    ``unchanged: True`` + ``ok: True`` sans plus de détail était
+    indiscernable d'un vrai succès de poussée.
+    """
+    monkeypatch.setattr(codi6, "ACK_TIMEOUT", 0.05)
+    section = codi6.codi6_get_settings()
+    first = codi6.codi6_apply_state(section, force=True)
+    assert first["ok"] is True
+    assert first["nothing_to_push"] is False
+    assert first["sent"][0] == "GLOBAL FPS 25"
+
+    # Même état, sans force : le diff est vide.
+    second = codi6.codi6_apply_state(section)
+    assert second["unchanged"] is True
+    assert second["nothing_to_push"] is True
+    assert second["sent"] == []
+    # aucun envoi en plus (hors le readback STATE de la 1re poussée)
+    assert attached.written == first["sent"] + ["STATE"]
+
+
+
+def test_apply_state_force_sends_wired_channels_even_when_off(
+        monkeypatch, attached):
+    """C4 : en ``force=True``, un canal CÂBLÉ éteint est réémis.
+
+    Après un reset du MCU (EEPROM invalide) le boîtier est « tout off » :
+    sauter les canaux éteints laissait le boîtier dans le noir alors qu'on
+    prétendait avoir resynchronisé.
+    """
+    monkeypatch.setattr(codi6, "ACK_TIMEOUT", 0.05)
+    section = codi6.codi6_get_settings()
+    for channel in section["channels"]:
+        channel["effect"]["anim"] = "off"
+        if channel["id"] <= 4:
+            channel["wired"] = True
+    result = codi6.codi6_apply_state(section, force=True)
+    assert result["ok"] is True
+    assert result["nothing_to_push"] is False
+    assert "CH 1 LEDS 18" in result["sent"]
+    assert "CH 1 ANIM off" in result["sent"]
+    assert "CH 4 ANIM off" in result["sent"]
+    # les connecteurs libres (non câblés, 0 LED, off) restent muets
+    assert not any(line.startswith("CH 5") for line in result["sent"])
+    assert not any(line.startswith("CH 6") for line in result["sent"])
+
+
+def test_dispatch_empty_reports_nothing_to_push():
+    result = codi6._dispatch([])
+    assert result["ok"] is True
+    assert result["unchanged"] is True
+    assert result["nothing_to_push"] is True
+    assert result["sent"] == []
 
 
 def test_apply_state_non_blocking_returns_immediately(monkeypatch, attached):
@@ -644,7 +858,7 @@ def test_apply_state_non_blocking_returns_immediately(monkeypatch, attached):
 
     monkeypatch.setattr(codi6, "_send", slow_send)
     section = codi6.codi6_get_settings()
-    section["channels"][0]["effect"]["mode"] = "chase"
+    section["channels"][0]["effect"]["anim"] = "scroll"
 
     result = codi6.codi6_apply_state(section, non_blocking=True)
     assert result["async"] is True
@@ -653,7 +867,7 @@ def test_apply_state_non_blocking_returns_immediately(monkeypatch, attached):
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline and not attached.written:
         time.sleep(0.01)
-    assert attached.written == ["CH 1 MODE chase"]
+    assert attached.written[0] == "CH 1 ANIM scroll"
 
 
 def test_save_eeprom_sends_save(attached):
@@ -680,12 +894,18 @@ def test_connect_ping_pong_then_full_push(monkeypatch, cfgdir, with_pyserial):
     result = codi6.codi6_connect()
     assert result["ok"] is True
     assert result["port"] == "/dev/ttyUSB0"
-    assert result["firmware"] == "1.0.0"
+    assert result["firmware"] == "2.0.0"
     assert result["connected"] is True
     assert port.written[0] == "PING"
     assert "VERSION" in port.written
     assert "GLOBAL FPS 25" in port.written        # poussée complète
-    assert "CH 1 MODE fire" in port.written
+    assert "CH 1 ANIM incandescence" in port.written
+    assert "CH 1 PALETTE uni" in port.written
+    assert "CH 1 DEPTH 30" in port.written
+    # Readback : l'état réel du MCU est relu et comparé (aucun écart ici)
+    assert port.written[-1] == "STATE"
+    assert result["verify"]["checked"] is True
+    assert result["verify"]["mismatch"] == []
 
     # Idempotent : un second appel ne rouvre pas le port.
     calls = []
@@ -695,6 +915,74 @@ def test_connect_ping_pong_then_full_push(monkeypatch, cfgdir, with_pyserial):
 
     codi6.codi6_close()
     assert port.closed is True
+
+
+def test_connect_open_port_with_stale_ack_reprobes_and_pushes(
+        monkeypatch, cfgdir, with_pyserial):
+    """C3 : port ouvert mais ACK périmé ⇒ PING/PONG + poussée forcée.
+
+    Avant : ``codi6_connect`` rendait ``{"ok": True, "connected": False, …}``
+    sans rien envoyer — le lien n'était jamais ré-amorcé (ni PING, ni
+    ré-application de l'état).
+    """
+    port = FakePort()
+    monkeypatch.setattr(codi6, "_port", port)
+    monkeypatch.setattr(codi6, "_port_name", "/dev/ttyUSB0")
+    monkeypatch.setattr(codi6, "_last_ack_at", 0.0)      # ACK périmé
+    monkeypatch.setattr(codi6, "ACK_TIMEOUT", 0.05)
+    monkeypatch.setattr(codi6, "PING_RETRY_DELAY", 0.01)
+
+    def no_reopen(name):          # le port ne doit PAS être rouvert (DTR !)
+        raise AssertionError("le port déjà ouvert ne doit pas être rouvert")
+
+    monkeypatch.setattr(codi6, "_open_port", no_reopen)
+
+    result = codi6.codi6_connect(timeout=0.5)
+    assert result["ok"] is True
+    assert result["connected"] is True
+    assert result["applied"] is True
+    assert port.written[0] == "PING"
+    assert "VERSION" in port.written
+    assert "GLOBAL FPS 25" in port.written          # poussée forcée
+    assert "CH 1 ANIM incandescence" in port.written
+    assert result["error"] is None
+
+
+def test_connect_fresh_ack_is_idempotent_without_traffic(monkeypatch, cfgdir,
+                                                         with_pyserial):
+    """Inverse de C3 : ACK frais ⇒ ok immédiat, aucune ligne sur le fil."""
+    port = FakePort()
+    monkeypatch.setattr(codi6, "_port", port)
+    monkeypatch.setattr(codi6, "_port_name", "/dev/ttyUSB0")
+    monkeypatch.setattr(codi6, "_last_ack_at", time.monotonic())
+    monkeypatch.setattr(codi6, "ACK_TIMEOUT", 0.05)
+    monkeypatch.setattr(codi6, "_open_port",
+                        lambda name: (_ for _ in ()).throw(AssertionError))
+
+    result = codi6.codi6_connect()
+    assert result["ok"] is True
+    assert result["connected"] is True
+    assert port.written == []
+
+
+def test_connect_reports_push_failure_without_lying(monkeypatch, cfgdir,
+                                                   with_pyserial):
+    """Une poussée initiale refusée est remontée dans ``error``/``applied``."""
+    port = FakePort(replies={"CH 1 ANIM incandescence": "ERR BAD_VALUE"})
+    monkeypatch.setattr(codi6, "_open_port", lambda name: port)
+    monkeypatch.setattr(codi6, "_by_id_ports", lambda: [])
+    monkeypatch.setattr(
+        codi6, "list_ports",
+        _fake_list_ports([FakePortInfo("/dev/ttyUSB0", vid=codi6.CODI6_VID,
+                                       pid=codi6.CODI6_PID)]))
+    monkeypatch.setattr(codi6, "ACK_TIMEOUT", 0.05)
+
+    result = codi6.codi6_connect()
+    assert result["ok"] is True                 # le lien est amorcé…
+    assert result["applied"] is False           # …mais l'état n'est pas passé
+    assert "CH 1 ANIM incandescence" in result["error"]
+    assert result["errors"] and "ERR BAD_VALUE" in result["errors"][0]
+    assert result["sent"][-1] == "CH 1 ANIM incandescence"
 
 
 def test_connect_without_device(monkeypatch, cfgdir, with_pyserial):
@@ -777,17 +1065,210 @@ def test_status_shape(monkeypatch, cfgdir, with_pyserial):
     monkeypatch.setattr(codi6, "_by_id_ports", lambda: [])
     status = codi6.codi6_status()
     assert set(status) == {"available", "detected", "port", "connected",
-                           "firmware", "channels", "error"}
+                           "firmware", "channels", "error",
+                           "legacy_firmware", "firmware_note",
+                           "mcu_channels", "mcu_mismatch", "mcu_checked_at"}
     assert len(status["channels"]) == 6
+    # Aucun readback n'a encore eu lieu : on ne prétend rien connaître
+    assert status["mcu_channels"] is None
+    assert status["mcu_mismatch"] == []
+    assert status["legacy_firmware"] is False
+    assert status["firmware_note"] is None
 
 
 def test_update_settings_pushes_only_the_patch(monkeypatch, attached):
     monkeypatch.setattr(codi6, "ACK_TIMEOUT", 0.05)
     result = codi6.codi6_update_settings(
-        channels=[{"id": 3, "effect": {"mode": "breathe"}}])
-    assert result["settings"]["channels"][2]["effect"]["mode"] == "breathe"
-    assert result["settings"]["channels"][0]["effect"]["mode"] == "fire"
-    assert result["push"]["sent"] == ["CH 3 MODE breathe"]
+        channels=[{"id": 3, "effect": {"anim": "pulse"}}])
+    assert result["settings"]["channels"][2]["effect"]["anim"] == "pulse"
+    assert result["settings"]["channels"][0]["effect"]["anim"] == "incandescence"
+    assert result["push"]["sent"] == ["CH 3 ANIM pulse"]
+
+
+# ═══════════════════════════════════════════════════════════════
+# 5bis. Protocole 2.0.0 : ACK strict, readback STATE, firmware 1.x
+# ═══════════════════════════════════════════════════════════════
+
+def test_classify_only_ok_acks_a_command():
+    """Seul ``OK …`` acquitte une commande (PONG/VERSION/STATE/BOOT non)."""
+    assert codi6._classify("OK CH 1 LEDS 18")["ok"] is True
+    assert codi6._classify("ERR BAD_VALUE")["ok"] is False
+    # ⚠ le bug corrigé : ces lignes « acquittaient » la 1re commande
+    for line in ("PONG 1", "VERSION 2.0.0", "STATE 1:18,off,uni,0,0,0,",
+                 "BOOT 2.0.0"):
+        result = codi6._classify(line)
+        assert result["ok"] is False, line
+        assert "inattendue" in result["error"]
+    # … mais chacune est bien la réponse de SON interrogation
+    assert codi6._classify("PONG 1", "PONG")["ok"] is True
+    assert codi6._classify("VERSION 2.0.0", "VERSION")["ok"] is True
+    assert codi6._classify("STATE 1:18", "STATE")["ok"] is True
+    # et `OK` n'est pas une réponse à PING
+    assert codi6._classify("OK APPLY", "PONG")["ok"] is False
+
+
+def test_expected_prefix_per_command():
+    assert codi6._expected_prefix("PING") == "PONG"
+    assert codi6._expected_prefix("VERSION") == "VERSION"
+    assert codi6._expected_prefix("STATE") == "STATE"
+    assert codi6._expected_prefix("CH 1 LEDS 18") == "OK"
+    assert codi6._expected_prefix("SAVE") == "OK"
+    assert codi6._expected_prefix("") == "OK"
+
+
+def test_send_ignores_boot_line_and_waits_for_the_real_ack(monkeypatch):
+    """Un ``BOOT`` (reset DTR) n'acquitte pas la commande : on attend le OK."""
+    port = FakePort()
+    port._buffer = b"BOOT 2.0.0\n"
+    port.in_waiting = len(port._buffer)
+    monkeypatch.setattr(codi6, "_port", port)
+    monkeypatch.setattr(codi6, "_port_name", "/dev/ttyUSB0")
+    monkeypatch.setattr(codi6, "ACK_TIMEOUT", 0.05)
+
+    result = codi6._send("CH 1 LEDS 18")
+    assert result["ok"] is True
+    assert result["ack"] == "OK CH 1 LEDS 18"
+
+
+def test_parse_state_line_v2_and_v1():
+    line = ("STATE 1:18,incandescence,uni,255,80,0,255,0,0,50,60,bounce,30;"
+            "6:0,off,uni,0,0,0,0,0,0,50,60,fwd,30;FPS=40")
+    parsed = codi6.parse_state_line(line)
+    assert parsed["format"] == 2
+    assert parsed["fps"] == 40
+    first = parsed["channels"][1]
+    assert first["leds"] == 18
+    assert first["anim"] == "incandescence"
+    assert first["palette"] == "uni"
+    assert first["colors"] == [[255, 80, 0], [255, 0, 0]]
+    assert first["speed"] == 50
+    assert first["brightness"] == 60
+    assert first["direction"] == "bounce"
+    assert first["depth"] == 30
+
+    legacy = codi6.parse_state_line("STATE 1:18,fire,255,80,0,50,60;FPS=25")
+    assert legacy["format"] == 1
+    assert legacy["channels"][1]["anim"] == "incandescence"
+    assert legacy["channels"][1]["palette"] == "uni"
+    assert legacy["channels"][1]["mode"] == "fire"
+    assert legacy["channels"][1]["direction"] is None
+    assert legacy["channels"][1]["depth"] is None
+
+    # rien d'exploitable → None (on n'invente pas un état)
+    assert codi6.parse_state_line("PONG 1") is None
+    assert codi6.parse_state_line("") is None
+
+
+def test_verify_state_reports_mismatch_and_repairs(monkeypatch, attached):
+    """Readback : un canal resté noir côté MCU est vu ET réémis."""
+    monkeypatch.setattr(codi6, "ACK_TIMEOUT", 0.05)
+    section = codi6.codi6_get_settings()
+    # le « MCU » est éteint sur les canaux 1..4 (ventilos noirs)
+    for ch in range(1, 5):
+        attached.state[ch]["anim"] = "off"
+    attached.written.clear()
+
+    verify = codi6.codi6_verify_state(section)
+    assert verify["checked"] is True
+    assert verify["format"] == 2
+    assert verify["initial_mismatch"] == [1, 2, 3, 4]
+    # les canaux divergents ont été réémis…
+    assert verify["repaired"] == [1, 2, 3, 4]
+    assert "CH 1 ANIM incandescence" in verify["repaired_commands"]
+    # … et le MCU est maintenant conforme
+    assert verify["mismatch"] == []
+    assert codi6.codi6_verify_state(section)["mismatch"] == []
+
+
+def test_verify_state_without_state_reply_is_not_a_failure(
+        monkeypatch, attached):
+    """Pas de STATE exploitable : on rapporte « non vérifié », pas un échec."""
+    monkeypatch.setattr(codi6, "ACK_TIMEOUT", 0.05)
+    attached.replies["STATE"] = "ERR UNKNOWN_CMD"     # firmware 1.x sans STATE
+    verify = codi6.codi6_verify_state(codi6.codi6_get_settings())
+    assert verify["checked"] is False
+    assert verify["error"]
+    assert verify["mismatch"] == []
+
+
+def test_status_exposes_mcu_readback_after_a_push(monkeypatch, cfgdir,
+                                                  with_pyserial, attached):
+    """``/api/codi6/status`` expose l'état RÉEL du MCU et ses écarts."""
+    monkeypatch.setattr(codi6, "ACK_TIMEOUT", 0.05)
+    monkeypatch.setattr(codi6, "_by_id_ports", lambda: [])
+    codi6.codi6_apply_state(codi6.codi6_get_settings(), force=True)
+
+    status = codi6.codi6_status()
+    assert status["mcu_channels"] is not None
+    assert len(status["mcu_channels"]) == 6
+    assert status["mcu_mismatch"] == []
+    assert status["mcu_checked_at"] is not None
+
+    # Le boîtier n'a pas suivi (ou la mémoire a bougé sans poussée) : l'écart
+    # entre l'état RELU et l'état désiré est visible dans le statut.
+    codi6.codi6_update_settings(
+        channels=[{"id": 1, "effect": {"anim": "scroll"}}], push=False)
+    status = codi6.codi6_status()
+    assert status["mcu_mismatch"] == [1]
+    assert status["mcu_channels"][0]["anim"] == "incandescence"
+
+
+def test_legacy_firmware_gets_mode_commands_and_a_status_note(
+        monkeypatch, cfgdir, with_pyserial):
+    """Firmware 1.0.0 : jeu de commandes legacy + avertissement du statut."""
+    port = FakePort(version="1.0.0")
+    monkeypatch.setattr(codi6, "_open_port", lambda name: port)
+    monkeypatch.setattr(codi6, "_by_id_ports", lambda: [])
+    monkeypatch.setattr(
+        codi6, "list_ports",
+        _fake_list_ports([FakePortInfo("/dev/ttyUSB0", vid=codi6.CODI6_VID,
+                                       pid=codi6.CODI6_PID)]))
+    monkeypatch.setattr(codi6, "ACK_TIMEOUT", 0.05)
+
+    result = codi6.codi6_connect()
+    assert result["firmware"] == "1.0.0"
+    assert "CH 1 MODE fire" in port.written
+    assert not any("ANIM" in line or "PALETTE" in line
+                   or "DEPTH" in line for line in port.written)
+
+    status = codi6.codi6_status()
+    assert status["legacy_firmware"] is True
+    assert "modèle d'effets simplifié" in status["firmware_note"]
+    assert "1.0.0" in status["firmware_note"]
+
+
+def test_config_migrates_a_legacy_mode_section(cfgdir):
+    """Un config.json 1.x (effets `mode`) est migré à la lecture."""
+    cfgdir.parent.mkdir(parents=True, exist_ok=True)
+    cfgdir.write_text(json.dumps({
+        "version": 4,
+        "codi6": {"channels": [
+            {"id": 1, "wired": True, "leds": 18,
+             "effect": {"mode": "fire", "color": [10, 20, 30],
+                        "color2": [40, 50, 60], "speed": 70,
+                        "brightness": 80, "direction": "rev"}},
+            {"id": 2, "wired": True, "leds": 18,
+             "effect": {"mode": "rainbow"}},
+            {"id": 3, "wired": True, "leds": 18,
+             "effect": {"mode": "chase"}},
+            {"id": 4, "wired": True, "leds": 18,
+             "effect": {"mode": "breathe"}},
+        ]},
+    }))
+    section = config.load()["codi6"]
+    effects = [ch["effect"] for ch in section["channels"]]
+    assert (effects[0]["anim"], effects[0]["palette"]) == \
+        ("incandescence", "uni")
+    assert effects[0]["colors"] == [[10, 20, 30], [40, 50, 60]]
+    assert effects[0]["speed"] == 70
+    assert effects[0]["direction"] == "rev"
+    assert (effects[1]["anim"], effects[1]["palette"]) == \
+        ("scroll", "arcenciel")
+    assert (effects[2]["anim"], effects[2]["palette"]) == ("scroll", "deux")
+    assert (effects[3]["anim"], effects[3]["palette"]) == ("pulse", "uni")
+    for effect in effects:
+        assert "mode" not in effect
+        assert effect["depth"] == 30
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -818,23 +1299,25 @@ def test_reference_payload_exposes_codi6(bx):
     payload = server._reference_payload(config.load())
     assert "codi6" in payload
     assert len(payload["codi6"]["channels"]) == 6
-    assert payload["codi6"]["channels"][0]["effect"]["mode"] == "fire"
+    assert payload["codi6"]["channels"][0]["effect"]["anim"] == "incandescence"
 
 
 def test_save_current_freezes_codi6_and_saves_eeprom(monkeypatch, bx):
     """Save fige l'état mémoire CODI6 et demande l'écriture EEPROM."""
     codi6.codi6_update_settings(
-        channels=[{"id": 1, "effect": {"mode": "rainbow"}}], push=False)
+        channels=[{"id": 1, "effect": {"anim": "scroll",
+                                        "palette": "arcenciel"}}], push=False)
     saved = []
     monkeypatch.setattr(codi6, "_send", lambda cmd: (saved.append(cmd),
                         {"ok": True, "ack": "OK SAVE", "error": None})[1])
 
     reference = bx.save_current()
 
-    assert reference["codi6"]["channels"][0]["effect"]["mode"] == "rainbow"
+    assert reference["codi6"]["channels"][0]["effect"]["anim"] == "scroll"
     assert saved == ["SAVE"]
     on_disk = config.load()["codi6"]
-    assert on_disk["channels"][0]["effect"]["mode"] == "rainbow"
+    assert on_disk["channels"][0]["effect"]["anim"] == "scroll"
+    assert on_disk["channels"][0]["effect"]["palette"] == "arcenciel"
 
 
 def test_save_current_tolerates_absent_device(monkeypatch, bx):
@@ -859,6 +1342,25 @@ def test_restore_reference_applies_codi6_non_blocking(monkeypatch, bx):
     ref = bx.restore_reference()
     assert calls and calls[0][1] is True
     assert calls[0][0] == ref["codi6"]
+
+
+def test_restore_reference_forces_full_codi6_push(monkeypatch, bx):
+    """C1 : un restore est une RESYNCHRONISATION (``force=True``).
+
+    Sans ``force``, le diff contre l'état mémoire est vide après un reset du
+    MCU (EEPROM invalide ⇒ canaux off côté boîtier) : rien n'était envoyé.
+    """
+    calls = []
+    recorder = lambda section, non_blocking=False, force=False: calls.append(
+        (section, non_blocking, force))
+    monkeypatch.setattr(codi6, "codi6_apply_state", recorder)
+    monkeypatch.setattr(server, "codi6_apply_state", recorder)
+
+    ref = bx.restore_reference()
+    assert calls, "restore doit réappliquer la section codi6"
+    assert calls[0][0] == ref["codi6"]
+    assert calls[0][1] is True        # non bloquant (pas de device supposé)
+    assert calls[0][2] is True        # force : tout réémettre
 
 
 def test_restore_reference_never_raises_without_hardware(bx):
@@ -911,7 +1413,8 @@ def test_route_apply_patches_memory_without_device(cfgdir):
     with TestClient(server.app) as client:
         response = client.post("/api/codi6/apply", json={
             "channels": [{"id": 2, "leds": 24,
-                          "effect": {"mode": "chase", "speed": 90}}],
+                          "effect": {"anim": "scroll", "palette": "deux",
+                                     "speed": 90}}],
             "fps": 30,
         })
     assert response.status_code == 200
@@ -920,11 +1423,78 @@ def test_route_apply_patches_memory_without_device(cfgdir):
     assert body["settings"]["device"]["fps"] == 30
     channel = body["settings"]["channels"][1]
     assert channel["leds"] == 24
-    assert channel["effect"]["mode"] == "chase"
+    assert channel["effect"]["anim"] == "scroll"
+    assert channel["effect"]["palette"] == "deux"
     assert channel["effect"]["speed"] == 90
     # Le boîtier est absent : la poussée est un échec explicite, pas un ok.
     assert body["push"]["ok"] is False
     assert "non ouvert" in body["push"]["errors"][0]
+
+
+def test_route_resync_pushes_full_state(monkeypatch, cfgdir):
+    """C1 : POST /api/codi6/resync réémet TOUT l'état (canaux compris)."""
+    sent = []
+
+    def fake_send(cmd):
+        sent.append(cmd)
+        return {"ok": True, "ack": "OK " + cmd.split()[0], "error": None}
+
+    monkeypatch.setattr(codi6, "_send", fake_send)
+    with TestClient(server.app) as client:
+        response = client.post("/api/codi6/resync")
+        second = client.post("/api/codi6/resync")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["ok"] is True
+    assert body["nothing_to_push"] is False
+    assert body["sent"][0] == "GLOBAL FPS 25"
+    assert "CH 1 LEDS 18" in body["sent"]
+    assert "CH 1 ANIM incandescence" in body["sent"]
+    assert "CH 4 ANIM incandescence" in body["sent"]
+    # l'état mémoire n'est pas modifié par la resynchro
+    assert body["settings"]["channels"][0]["effect"]["anim"] == "incandescence"
+    # la 2e resynchro réémet TOUT (ce n'est pas un diff vide)
+    assert second.status_code == 200
+    assert second.json()["sent"] == body["sent"]
+    # chaque poussée est suivie de son readback STATE
+    assert len(sent) == 2 * (len(body["sent"]) + 1)
+
+
+def test_route_apply_accepts_force(monkeypatch, cfgdir):
+    """C1 : ``{"force": true}`` sur /api/codi6/apply réémet tout."""
+    monkeypatch.setattr(codi6, "_send", lambda cmd: {
+        "ok": True, "ack": "OK", "error": None})
+    with TestClient(server.app) as client:
+        response = client.post("/api/codi6/apply", json={
+            "channels": [{"id": 1, "effect": {"anim": "static"}}],
+            "force": True,
+        })
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["settings"]["channels"][0]["effect"]["anim"] == "static"
+    push = body["push"]
+    assert push["ok"] is True
+    assert push["nothing_to_push"] is False
+    assert "GLOBAL FPS 25" in push["sent"]
+    assert "CH 1 ANIM static" in push["sent"]
+    assert "CH 4 ANIM incandescence" in push["sent"]   # le reste part aussi
+
+
+def test_route_apply_without_force_still_sends_only_the_diff(
+        monkeypatch, cfgdir):
+    """Sans ``force``, /api/codi6/apply reste un diff (comportement acquis)."""
+    sent = []
+    monkeypatch.setattr(codi6, "_send", lambda cmd: (sent.append(cmd), {
+        "ok": True, "ack": "OK", "error": None})[1])
+    with TestClient(server.app) as client:
+        client.post("/api/codi6/apply", json={
+            "channels": [{"id": 2, "effect": {"anim": "scroll",
+                                              "palette": "deux"}}]})
+    # le diff, puis le readback STATE
+    assert sent == ["CH 2 ANIM scroll", "CH 2 PALETTE deux", "STATE"]
 
 
 def test_route_channels_requires_list(cfgdir):
@@ -956,7 +1526,8 @@ def test_route_channels_normalizes_lengths(cfgdir):
 
 def test_firmware_info_reads_info_json():
     info = codi6.codi6_firmware_info()
-    assert info["version"] == "1.0.0"
+    assert info["version"] == "2.0.0"
+    assert info["protocol_version"] == "2.0.0"
     assert info["max_channels"] == 6
     assert info["max_total_leds"] == 192
     assert info["max_leds_per_channel"] == 90
@@ -1038,6 +1609,7 @@ def test_avrdude_command_matches_unos_bootloader():
                                     "/usr/bin/avrdude")
     assert command == [
         "/usr/bin/avrdude",
+        "-D",                     # PAS d'effacement auto : l'EEPROM survit
         "-c", "arduino",          # UNO/CH340 à bootloader optiboot
         "-p", "m328p",
         "-P", "/dev/ttyUSB0",
@@ -1124,7 +1696,7 @@ def test_flash_success_closes_port_runs_avrdude_and_reapplies_state(
 
     assert len(runs) == 1
     assert runs[0]["command"] == [
-        "/usr/bin/avrdude", "-c", "arduino", "-p", "m328p",
+        "/usr/bin/avrdude", "-D", "-c", "arduino", "-p", "m328p",
         "-P", "/dev/ttyUSB0", "-b", "115200",
         "-U", f"flash:w:{firmware_dir.hex}:i",
     ]
@@ -1244,6 +1816,57 @@ def test_flash_reports_reconnect_failure_honestly(monkeypatch, cfgdir,
     assert result["reconnect"]["ok"] is False
 
 
+def test_flash_push_failure_is_not_masked(monkeypatch, cfgdir, firmware_dir,
+                                         with_pyserial, attached):
+    """C2 : flash écrit MAIS poussée post-flash refusée ⇒ ``ok`` faux.
+
+    Avant : ``codi6_connect`` renvoyait ``ok=True`` malgré l'échec de la
+    poussée et ``codi6_flash`` ne testait que ``reconnect.ok`` ⇒ l'UI
+    annonçait « Firmware installé, état ré-appliqué » alors que les LED
+    restaient éteintes.
+    """
+    entries = [FakePortInfo("/dev/ttyUSB0", vid=codi6.CODI6_VID,
+                            pid=codi6.CODI6_PID)]
+    monkeypatch.setattr(codi6, "list_ports", _fake_list_ports(entries))
+    reopened = FakePort(replies={"CH 1 ANIM incandescence": "ERR BAD_VALUE"})
+    monkeypatch.setattr(codi6, "_open_port", lambda name: reopened)
+    run, _runs = _fake_run(returncode=0)
+    monkeypatch.setattr(codi6.subprocess, "run", run)
+    monkeypatch.setattr(codi6, "ACK_TIMEOUT", 0.05)
+
+    result = codi6.codi6_flash()
+
+    assert result["flashed"] is True
+    assert result["ok"] is False
+    assert result["reconnect"]["ok"] is True
+    assert "CH 1 ANIM incandescence" in result["reconnect"]["error"]
+    assert result["error"] is not None
+    assert "état non ré-appliqué" in result["error"]
+    assert "CH 1 ANIM incandescence" in result["error"]
+
+
+def test_flash_logs_sent_lines_and_errors(monkeypatch, cfgdir, firmware_dir,
+                                          with_pyserial, attached, caplog):
+    """C5 : les lignes envoyées/refusées après le flash sont tracées."""
+    entries = [FakePortInfo("/dev/ttyUSB0", vid=codi6.CODI6_VID,
+                            pid=codi6.CODI6_PID)]
+    monkeypatch.setattr(codi6, "list_ports", _fake_list_ports(entries))
+    reopened = FakePort(replies={"CH 1 ANIM incandescence": "ERR BAD_VALUE"})
+    monkeypatch.setattr(codi6, "_open_port", lambda name: reopened)
+    run, _runs = _fake_run(returncode=0)
+    monkeypatch.setattr(codi6.subprocess, "run", run)
+    monkeypatch.setattr(codi6, "ACK_TIMEOUT", 0.05)
+
+    with caplog.at_level("INFO", logger="ballistix.codi6"):
+        codi6.codi6_flash()
+
+    text = "\n".join(record.getMessage() for record in caplog.records)
+    assert "ligne(s) envoyée(s) après flash" in text
+    assert "GLOBAL FPS 25" in text
+    assert "reconnexion incomplète" in text
+    assert "ERR BAD_VALUE" in text
+
+
 def test_flash_is_exclusive_busy_guard(monkeypatch, cfgdir, firmware_dir,
                                       with_pyserial, attached):
     run, runs = _fake_run(returncode=0)
@@ -1354,6 +1977,29 @@ def test_route_flash_flashed_but_disconnected_message(cfgdir, monkeypatch):
     assert body["ok"] is False
     assert body["flashed"] is True
     assert "n'a pas répondu après le flash" in body["message"]
+
+
+def test_route_flash_push_failure_shows_reconnect_error(cfgdir, monkeypatch):
+    """C2 : flash écrit + poussée refusée ⇒ message honnête (pas « ok »)."""
+    push_error = "CH 1 MODE fire → ERR BAD_VALUE"
+    monkeypatch.setattr(server, "codi6_flash", lambda port=None, *a, **k:
+                        _flash_payload(
+                            ok=False, flashed=True,
+                            error="firmware flashé mais état non ré-appliqué : "
+                                  + push_error,
+                            reconnect={"ok": True, "connected": True,
+                                       "port": "/dev/ttyUSB0",
+                                       "firmware": "1.0.0", "applied": False,
+                                       "error": push_error,
+                                       "sent": ["GLOBAL FPS 25"],
+                                       "errors": [push_error]}))
+    with TestClient(server.app) as client:
+        body = client.post("/api/codi6/firmware/flash", json={}).json()
+    assert body["ok"] is False
+    assert body["flashed"] is True
+    assert "l'état n'a pas pu être ré-appliqué" in body["message"]
+    assert push_error in body["message"]
+    assert body["reconnect"]["error"] == push_error
 
 
 def test_route_flash_busy_returns_409(cfgdir, monkeypatch):

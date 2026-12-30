@@ -30,7 +30,7 @@ MAX_BACKUPS = 5
 # matériel en temps réel ne touchent JAMAIS ce fichier tant qu'un Save
 # n'a pas été demandé.
 DEFAULT_CONFIG: Dict[str, Any] = {
-    "version": 4,
+    "version": 5,
     "metadata": {
         "created": None,  # Set on first save
         "updated": None,  # Set on each save
@@ -97,9 +97,16 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # possède une tranche DYNAMIQUE (offset = somme des leds précédentes).
     # ``max_leds_per_channel`` (90) est la borne matérielle d'UN canal.
     #
-    # Comme pour le Kraken, le matériel ne fait AUCUN readback fiable :
-    # cette section est la seule connaissance de l'état de repos, et
-    # l'état « courant » vit en mémoire dans ballistix/codi6.py.
+    # Comme pour le Kraken, cette section est la RÉFÉRENCE persistée et
+    # l'état « courant » vit en mémoire dans ballistix/codi6.py. Depuis le
+    # firmware 2.0.0 le MCU RELIT son état (``STATE``) : le daemon compare
+    # l'état réel du boîtier à cette référence et réémet les canaux
+    # divergents.
+    #
+    # MODÈLE D'EFFET : « PALETTE × ANIMATION » (firmware 2.0.0). Un canal
+    # n'a plus un `mode` monolithique mais un couple `anim` × `palette`,
+    # deux couleurs (``colors``), une vitesse, une luminosité, une
+    # direction de défilement et une profondeur ``depth``.
     "codi6": {
         "enabled": True,
         "port": None,          # None = détection auto (VID:PID 1a86:7523)
@@ -113,34 +120,40 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "channels": [
             {"id": 1, "label": "Ventilo 1", "pin": 6, "wired": True,
              "leds": 18,
-             "effect": {"mode": "fire", "color": [255, 80, 0],
-                        "color2": [255, 0, 0], "speed": 50,
-                        "brightness": 60, "direction": "fwd"}},
+             "effect": {"anim": "incandescence", "palette": "uni",
+                        "colors": [[255, 80, 0], [255, 0, 0]],
+                        "speed": 50, "brightness": 60,
+                        "direction": "fwd", "depth": 30}},
             {"id": 2, "label": "Ventilo 2", "pin": 5, "wired": True,
              "leds": 18,
-             "effect": {"mode": "fire", "color": [255, 80, 0],
-                        "color2": [255, 0, 0], "speed": 50,
-                        "brightness": 60, "direction": "fwd"}},
+             "effect": {"anim": "incandescence", "palette": "uni",
+                        "colors": [[255, 80, 0], [255, 0, 0]],
+                        "speed": 50, "brightness": 60,
+                        "direction": "fwd", "depth": 30}},
             {"id": 3, "label": "Ventilo 3", "pin": 3, "wired": True,
              "leds": 18,
-             "effect": {"mode": "fire", "color": [255, 80, 0],
-                        "color2": [255, 0, 0], "speed": 50,
-                        "brightness": 60, "direction": "fwd"}},
+             "effect": {"anim": "incandescence", "palette": "uni",
+                        "colors": [[255, 80, 0], [255, 0, 0]],
+                        "speed": 50, "brightness": 60,
+                        "direction": "fwd", "depth": 30}},
             {"id": 4, "label": "Façade Lian Li Lancool II", "pin": 9,
              "wired": True, "leds": 18,
-             "effect": {"mode": "fire", "color": [255, 80, 0],
-                        "color2": [255, 0, 0], "speed": 50,
-                        "brightness": 60, "direction": "fwd"}},
+             "effect": {"anim": "incandescence", "palette": "uni",
+                        "colors": [[255, 80, 0], [255, 0, 0]],
+                        "speed": 50, "brightness": 60,
+                        "direction": "fwd", "depth": 30}},
             {"id": 5, "label": "Connecteur 5 (non câblé)", "pin": None,
              "wired": False, "leds": 0,
-             "effect": {"mode": "off", "color": [255, 80, 0],
-                        "color2": [255, 0, 0], "speed": 50,
-                        "brightness": 60, "direction": "fwd"}},
+             "effect": {"anim": "off", "palette": "uni",
+                        "colors": [[255, 80, 0], [255, 0, 0]],
+                        "speed": 50, "brightness": 60,
+                        "direction": "fwd", "depth": 30}},
             {"id": 6, "label": "Connecteur 6 (non câblé)", "pin": None,
              "wired": False, "leds": 0,
-             "effect": {"mode": "off", "color": [255, 80, 0],
-                        "color2": [255, 0, 0], "speed": 50,
-                        "brightness": 60, "direction": "fwd"}},
+             "effect": {"anim": "off", "palette": "uni",
+                        "colors": [[255, 80, 0], [255, 0, 0]],
+                        "speed": 50, "brightness": 60,
+                        "direction": "fwd", "depth": 30}},
         ],
     },
     # ── Contrôleur ASUS Aura de la carte mère (HID 0b05:18f3) ────
@@ -188,8 +201,22 @@ CODI6_CHANNELS_TOTAL = 6            # canaux pilotables (ids 1..6)
 CODI6_CHANNELS_BOARD = 6            # canaux RÉELLEMENT pilotés par le MCU
 CODI6_MAX_TOTAL_LEDS = 192          # MAX_TOTAL_LEDS : quota de LED partagé
 CODI6_MAX_LEDS_PER_CHANNEL = 90     # MAX_LEDS_PER_CHANNEL : borne d'un canal
-CODI6_EFFECT_MODES = ("off", "static", "rainbow", "breathe", "chase", "fire")
-CODI6_DIRECTIONS = ("fwd", "rev")
+# Modèle « PALETTE × ANIMATION » (firmware 2.0.0) — miroir de
+# firmware/codi6/state.h (EffectAnim / EffectPalette / EffectDir).
+CODI6_ANIMS = ("off", "static", "pulse", "incandescence", "scroll")
+CODI6_PALETTES = ("uni", "deux", "degrade", "arcenciel", "feu")
+CODI6_DIRECTIONS = ("fwd", "rev", "bounce")
+# Table de MIGRATION des anciens effets monolithiques (firmware 1.x) :
+# `mode` → (anim, palette). Miroir de stateLegacyMode() côté firmware et de
+# CODI6_LEGACY_EFFECTS côté front.
+CODI6_LEGACY_EFFECTS = {
+    "off": ("off", "uni"),
+    "static": ("static", "uni"),
+    "rainbow": ("scroll", "arcenciel"),
+    "breathe": ("pulse", "uni"),
+    "chase": ("scroll", "deux"),
+    "fire": ("incandescence", "uni"),
+}
 CODI6_FPS_RANGE = (1, 60)
 CODI6_BAUDRATE_DEFAULT = 115200
 CODI6_LABEL_MAX = 48
@@ -432,21 +459,59 @@ def _clamp_int(value: Any, lo: int, hi: int, default: int) -> int:
 
 
 def normalize_codi6_effect(section: Any) -> dict:
-    """Valide/borne l'effet d'un canal CODI6 (ne lève jamais)."""
+    """Valide/borne l'effet d'un canal CODI6 (ne lève jamais).
+
+    Schéma courant (firmware 2.0.0) — « PALETTE × ANIMATION » :
+
+      ``{"anim", "palette", "colors": [[r,g,b], [r,g,b]], "speed",
+      "brightness", "direction", "depth"}``
+
+    ``colors`` porte TOUJOURS deux triplets (la palette ``uni`` n'en lit
+    qu'un, ``deux``/``degrade`` en lisent deux) : pas d'ambiguïté au diff.
+
+    MIGRATION : si ``anim`` est absent (config d'un firmware 1.x, qui ne
+    connaît que ``mode``), la table :data:`CODI6_LEGACY_EFFECTS` donne le
+    couple (anim, palette) et les anciennes clés ``color``/``color2``
+    alimentent ``colors``. La migration est IDEMPOTENTE (un effet déjà au
+    format courant traverse la fonction inchangé) et ``mode`` n'est JAMAIS
+    ré-émis : le schéma n'a qu'une seule vérité.
+    """
     src = section if isinstance(section, dict) else {}
-    mode = src.get("mode", "off")
-    if not isinstance(mode, str) or mode not in CODI6_EFFECT_MODES:
-        mode = "off"
+    anim = src.get("anim")
+    palette = src.get("palette")
+    if not isinstance(anim, str) or anim not in CODI6_ANIMS:
+        legacy = src.get("mode")
+        if isinstance(legacy, str) and legacy in CODI6_LEGACY_EFFECTS:
+            migrated_anim, migrated_palette = CODI6_LEGACY_EFFECTS[legacy]
+            anim = migrated_anim
+            if not isinstance(palette, str) or palette not in CODI6_PALETTES:
+                palette = migrated_palette
+        else:
+            anim = "off"
+    if not isinstance(palette, str) or palette not in CODI6_PALETTES:
+        palette = "uni"
+
+    # Couleurs : ``colors`` (nouveau) sinon color/color2 (legacy) sinon défauts.
+    raw_colors = src.get("colors")
+    if isinstance(raw_colors, (list, tuple)) and raw_colors:
+        first = sanitize_color(raw_colors[0])
+        second = (sanitize_color(raw_colors[1])
+                  if len(raw_colors) > 1 else sanitize_color([255, 0, 0]))
+    else:
+        first = sanitize_color(src.get("color", [255, 80, 0]))
+        second = sanitize_color(src.get("color2", [255, 0, 0]))
+
     direction = src.get("direction", "fwd")
     if not isinstance(direction, str) or direction not in CODI6_DIRECTIONS:
         direction = "fwd"
     return {
-        "mode": mode,
-        "color": sanitize_color(src.get("color", [255, 80, 0])),
-        "color2": sanitize_color(src.get("color2", [255, 0, 0])),
+        "anim": anim,
+        "palette": palette,
+        "colors": [first, second],
         "speed": _clamp_int(src.get("speed", 50), 0, 100, 50),
         "brightness": _clamp_int(src.get("brightness", 60), 0, 100, 60),
         "direction": direction,
+        "depth": _clamp_int(src.get("depth", 30), 0, 100, 30),
     }
 
 
@@ -465,10 +530,12 @@ def normalize_codi6(section: Any) -> dict:
       - ``wired: false`` ⇒ ``leds = 0`` (et ``pin = None``) ;
       - ``pin`` : ``None`` ou 2..13 (retombe sur la broche par défaut du
         canal, ou ``None``, si la valeur reçue est hors bornes) ;
-      - ``mode`` ∈ {"off","static","rainbow","breathe","chase","fire"}
-        sinon ``"off"`` ;
-      - couleurs : triplets 0..255 (:func:`sanitize_color`) ;
-      - ``speed``/``brightness`` : 0..100 ; ``direction`` : ``fwd``/``rev`` ;
+      - ``anim`` ∈ {"off","static","pulse","incandescence","scroll"}
+        (un ancien ``mode`` est migré par :func:`normalize_codi6_effect`) ;
+      - ``palette`` ∈ {"uni","deux","degrade","arcenciel","feu"} ;
+      - ``colors`` : deux triplets 0..255 (:func:`sanitize_color`) ;
+      - ``speed``/``brightness``/``depth`` : 0..100 ;
+        ``direction`` : ``fwd``/``rev``/``bounce`` ;
       - ``port`` : ``None`` ou une chaîne commençant par ``/dev/``.
     """
     defaults = DEFAULT_CONFIG["codi6"]

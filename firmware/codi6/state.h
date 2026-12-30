@@ -10,8 +10,10 @@
 // unique budget `MAX_TOTAL_LEDS` (192 par défaut) : un canal qui déclare
 // 18 LEDs n'en consomme que 18, et les suivants commencent tout de suite
 // après (offset dynamique = somme des `leds` des canaux précédents).
-// Un seul tampon `static CRGB leds[MAX_TOTAL_LEDS]` et une seule table de
-// chaleur `fxHeat[MAX_TOTAL_LEDS]` (effects.h).
+// Un seul tampon `static CRGB leds[MAX_TOTAL_LEDS]`. Aucune table de
+// chaleur n'est partagée : le modèle d'effet est « PALETTE × ANIMATION »
+// et l'animation d'incandescence est tirée d'un HASH déterministe
+// (index, canal) — 0 octet de table, aucun couplage entre canaux.
 //
 // Tailles paramétrables à la compilation :
 //     -DMAX_CHANNELS=6 -DMAX_TOTAL_LEDS=192 -DMAX_LEDS_PER_CHANNEL=90
@@ -31,39 +33,53 @@
 #define MAX_LEDS_PER_CHANNEL 90  // borne matérielle d'UN canal
 #endif
 
-// ── Modes d'effet (identifiants du protocole série) ────────────────
-enum EffectMode : uint8_t {
-  MODE_OFF     = 0,
-  MODE_STATIC  = 1,
-  MODE_RAINBOW = 2,
-  MODE_BREATHE = 3,
-  MODE_CHASE   = 4,
-  MODE_FIRE    = 5
+// ── ANIMATIONS (identifiants du protocole série v2) ────────────────
+// Le modèle d'effet est une COMPOSITION « palette × animation » :
+// l'animation décide de la façon dont la bande vit, la palette de ce
+// qu'elle montre. Voir effects.h.
+enum EffectAnim : uint8_t {
+  ANIM_OFF          = 0,
+  ANIM_STATIC       = 1,
+  ANIM_PULSE        = 2,
+  ANIM_INCANDESCENCE = 3,
+  ANIM_SCROLL       = 4
 };
 
-// ── Direction du chenillard / du feu ───────────────────────────────
+// ── PALETTES (identifiants du protocole série v2) ──────────────────
+enum EffectPalette : uint8_t {
+  PAL_UNI       = 0,   // une seule couleur (color)
+  PAL_DEUX      = 1,   // deux couleurs, coupure à u = 0.5
+  PAL_DEGRADE   = 2,   // dégradé linéaire color → color2
+  PAL_ARCENCIEL = 3,   // teinte de départ = color[0] (rouge)
+  PAL_FEU       = 4    // arrêts chauds en PROGMEM (ignore les couleurs)
+};
+
+// ── Direction du défilement ────────────────────────────────────────
 enum EffectDir : uint8_t {
   DIR_FWD = 0,
-  DIR_REV = 1
+  DIR_REV = 1,
+  DIR_BOUNCE = 2
 };
 
 // Version du firmware (protocole : PING → PONG 1, VERSION → VERSION x.y.z)
-#define CODI6_FIRMWARE_VERSION "1.0.0"
+#define CODI6_FIRMWARE_VERSION "2.0.0"
 
 // Bornes du protocole
 #define CODI6_FPS_MIN 1
 #define CODI6_FPS_MAX 60
 #define CODI6_FPS_DEFAULT 25
 
-// ── Configuration d'un canal (11 octets utiles, 12 en EEPROM) ──────
+// ── Configuration d'un canal (13 octets utiles, 14 en EEPROM) ──────
 struct ChannelConfig {
   uint8_t leds;        // 0..MAX_LEDS_PER_CHANNEL (0 = canal éteint)
-  uint8_t mode;        // EffectMode
+  uint8_t anim;        // EffectAnim
+  uint8_t palette;     // EffectPalette
   uint8_t color[3];    // couleur principale R,G,B
   uint8_t color2[3];   // couleur secondaire R,G,B
   uint8_t speed;       // 0..100
   uint8_t brightness;  // 0..100
-  uint8_t direction;   // EffectDir
+  uint8_t direction;   // EffectDir (défilement : fwd / rev / bounce)
+  uint8_t depth;       // 0..100 (luminosité mini / traîne)
 };
 
 // Broches des canaux 1..6. Le câblage est physique : ces broches sont des
@@ -128,20 +144,23 @@ static inline bool stateWouldOverflow(uint8_t ch, uint16_t value) {
 //   1      magie '6'
 //   2      version de format (CODI6_EE_FORMAT_VERSION)
 //   3      fps global
-//   4..    MAX_CHANNELS enregistrements de 12 octets
+//   4..    MAX_CHANNELS enregistrements de 14 octets
 //   n      CRC-8 des octets [0..n[
 //
-// Soit 4 + 6*12 + 1 = 77 octets (sur 1024 disponibles).
+// Soit 4 + 6*14 + 1 = 89 octets (sur 1024 disponibles).
 #define CODI6_EE_MAGIC0 0
 #define CODI6_EE_MAGIC1 1
 #define CODI6_EE_FORMAT 2
 #define CODI6_EE_FPS 3
 #define CODI6_EE_CH_BASE 4
-#define CODI6_EE_CH_SIZE 12
+#define CODI6_EE_CH_SIZE 14
 #define CODI6_EE_CRC (CODI6_EE_CH_BASE + (MAX_CHANNELS * CODI6_EE_CH_SIZE))
 #define CODI6_EE_TOTAL (CODI6_EE_CRC + 1)
-// Format 2 : modèle « quota total partagé » (offsets dynamiques).
-#define CODI6_EE_FORMAT_VERSION 2
+// Format 3 : modèle « palette × animation » (anim + palette + depth).
+// Aucune migration depuis le format 2 : une EEPROM d'un firmware 1.x est
+// REJETÉE (magie/version/CRC) ⇒ stateDefaults() ⇒ tous les canaux `off`,
+// puis le daemon repousse l'état (comportement nominal après un flash).
+#define CODI6_EE_FORMAT_VERSION 3
 
 // ── CRC-8 (poly 0x07, init 0x00) ───────────────────────────────────
 static inline uint8_t codi6Crc8Update(uint8_t crc, uint8_t value) {
@@ -161,12 +180,13 @@ static inline uint8_t codi6Crc8Update(uint8_t crc, uint8_t value) {
 // État « sûr » : tous les canaux éteints. C'est ce qu'on applique quand
 // l'EEPROM est vierge ou corrompue — on n'affiche JAMAIS un effet que
 // l'utilisateur n'a pas demandé. Les longueurs par défaut sont
-// plausibles (18 LEDs sur les 4 canaux câblés) mais le mode reste `off`.
+// plausibles (18 LEDs sur les 4 canaux câblés) mais l'animation reste `off`.
 static inline void stateDefaults() {
   globalFps = CODI6_FPS_DEFAULT;
   for (uint8_t c = 0; c < MAX_CHANNELS; c++) {
     channels[c].leds = (c < 4) ? 18 : 0;
-    channels[c].mode = MODE_OFF;
+    channels[c].anim = ANIM_OFF;
+    channels[c].palette = PAL_UNI;
     channels[c].color[0] = 255;
     channels[c].color[1] = 80;
     channels[c].color[2] = 0;
@@ -176,37 +196,59 @@ static inline void stateDefaults() {
     channels[c].speed = 50;
     channels[c].brightness = 60;
     channels[c].direction = DIR_FWD;
+    channels[c].depth = 30;
   }
 }
 
-// ── (Dé)sérialisation d'un canal (12 octets) ───────────────────────
+// ── Migration de l'ancien `MODE` (firmware 1.x) ────────────────────
+// `CH <n> MODE <id|nom>` reste accepté comme ALIAS LEGACY : il écrit le
+// couple (anim, palette) selon la table de migration (miroir de
+// ballistix/config.py:CODI6_LEGACY_EFFECTS et du front).
+static inline void stateLegacyMode(uint8_t mode, uint8_t *anim,
+                                   uint8_t *palette) {
+  switch (mode) {
+    case 1:  *anim = ANIM_STATIC;        *palette = PAL_UNI;       break;
+    case 2:  *anim = ANIM_SCROLL;        *palette = PAL_ARCENCIEL; break;
+    case 3:  *anim = ANIM_PULSE;         *palette = PAL_UNI;       break;
+    case 4:  *anim = ANIM_SCROLL;        *palette = PAL_DEUX;      break;
+    case 5:  *anim = ANIM_INCANDESCENCE; *palette = PAL_UNI;       break;
+    case 0:
+    default: *anim = ANIM_OFF;           *palette = PAL_UNI;       break;
+  }
+}
+
+// ── (Dé)sérialisation d'un canal (14 octets) ───────────────────────
 static inline void channelPack(uint8_t c, uint8_t *dst) {
   dst[0] = channels[c].leds;
-  dst[1] = channels[c].mode;
-  dst[2] = channels[c].color[0];
-  dst[3] = channels[c].color[1];
-  dst[4] = channels[c].color[2];
-  dst[5] = channels[c].color2[0];
-  dst[6] = channels[c].color2[1];
-  dst[7] = channels[c].color2[2];
-  dst[8] = channels[c].speed;
-  dst[9] = channels[c].brightness;
-  dst[10] = channels[c].direction;
-  dst[11] = 0;  // réservé (alignement / évolution)
+  dst[1] = channels[c].anim;
+  dst[2] = channels[c].palette;
+  dst[3] = channels[c].color[0];
+  dst[4] = channels[c].color[1];
+  dst[5] = channels[c].color[2];
+  dst[6] = channels[c].color2[0];
+  dst[7] = channels[c].color2[1];
+  dst[8] = channels[c].color2[2];
+  dst[9] = channels[c].speed;
+  dst[10] = channels[c].brightness;
+  dst[11] = channels[c].direction;
+  dst[12] = channels[c].depth;
+  dst[13] = 0;  // réservé (alignement / évolution)
 }
 
 static inline void channelUnpack(uint8_t c, const uint8_t *src) {
   channels[c].leds = src[0] > MAX_LEDS_PER_CHANNEL ? MAX_LEDS_PER_CHANNEL : src[0];
-  channels[c].mode = src[1] <= MODE_FIRE ? src[1] : MODE_OFF;
-  channels[c].color[0] = src[2];
-  channels[c].color[1] = src[3];
-  channels[c].color[2] = src[4];
-  channels[c].color2[0] = src[5];
-  channels[c].color2[1] = src[6];
-  channels[c].color2[2] = src[7];
-  channels[c].speed = src[8] > 100 ? 100 : src[8];
-  channels[c].brightness = src[9] > 100 ? 100 : src[9];
-  channels[c].direction = src[10] <= DIR_REV ? src[10] : DIR_FWD;
+  channels[c].anim = src[1] <= ANIM_SCROLL ? src[1] : ANIM_OFF;
+  channels[c].palette = src[2] <= PAL_FEU ? src[2] : PAL_UNI;
+  channels[c].color[0] = src[3];
+  channels[c].color[1] = src[4];
+  channels[c].color[2] = src[5];
+  channels[c].color2[0] = src[6];
+  channels[c].color2[1] = src[7];
+  channels[c].color2[2] = src[8];
+  channels[c].speed = src[9] > 100 ? 100 : src[9];
+  channels[c].brightness = src[10] > 100 ? 100 : src[10];
+  channels[c].direction = src[11] <= DIR_BOUNCE ? src[11] : DIR_FWD;
+  channels[c].depth = src[12] > 100 ? 100 : src[12];
 }
 
 // ── EEPROM ─────────────────────────────────────────────────────────

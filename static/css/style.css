@@ -997,6 +997,15 @@ input[type="color"].codi6-color:disabled { opacity: .45; cursor: not-allowed; }
 .codi6-color-row { display: flex; align-items: center; gap: 7px; flex: 1; min-width: 0; }
 .codi6-ch .slider-row { margin-top: 0; }
 .codi6-ch .slider-row label { margin-bottom: 2px; }
+/* Palette × animation : ligne des couleurs (masquée si la palette s'en passe)
+   et avertissement de combinaison sans effet visible (badge, non bloquant). */
+.codi6-colors-row.hidden, .codi6-field.hidden, .slider-row.hidden { display: none; }
+.codi6-combo {
+  flex: 1 1 100%; min-width: 0; font-size: 11px; line-height: 1.35;
+  color: var(--warn, #f0b429); border: 1px dashed var(--brd);
+  border-radius: var(--r-sm); padding: 4px 7px; background: var(--inset-bg);
+}
+.codi6-combo.hidden { display: none; }
 
 /* ── Aura (carte mère) : cartes de zone ─────────────────── */
 .aura-zones { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 10px; }

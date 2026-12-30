@@ -89,6 +89,14 @@ PID="$(start_server)"; sleep 0.5
 run_mode "codi6=flashfail&test=codi6-flashfail" "codi6-flashfail"
 stop_server "$PID"
 
+PID="$(start_server)"; sleep 0.5
+run_mode "codi6=pushfail&test=codi6-pushfail" "codi6-pushfail"
+stop_server "$PID"
+
+PID="$(start_server)"; sleep 0.5
+run_mode "codi6=mismatch&test=codi6-mismatch" "codi6-mismatch"
+stop_server "$PID"
+
 echo "── Scénario onglet Carte mère (Aura : zones, mode global, identification) ──"
 PID="$(start_server)"; sleep 0.5
 run_mode "test=aura" "aura"

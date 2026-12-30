@@ -1,12 +1,35 @@
-// effects.h — rendu des effets CODI6 (un effet indépendant par canal).
+// effects.h — rendu des effets CODI6 : « PALETTE × ANIMATION ».
 //
-// Contraintes : ATmega328P, 2 Ko de SRAM. On n'embarque PAS les 9 tableaux
-// `int[73]` du sketch d'origine (1 314 octets de SRAM à eux seuls !) :
-// l'effet « feu » est ré-implémenté avec UNE table de chaleur
-// `uint8_t fxHeat[MAX_LEDS_PER_CHANNEL]` (90 o, indexée par la position
-// DANS le canal), une palette 16 couleurs et un
-// générateur pseudo-aléatoire local par canal (xorshift16, aucune table,
-// aucune division).
+// Le modèle d'effet n'est plus une liste de 6 effets monolithiques mais la
+// COMPOSITION de deux choix indépendants :
+//
+//   PALETTE   P(u) → CRGB : uni, deux, degrade, arcenciel, feu
+//   ANIMATION a_i(t)      : off, static, pulse, incandescence, scroll
+//
+// Pour chaque LED i d'une bande de n LEDs (u_i = i/(n-1)) :
+//
+//     v_i    = wrap01(u_i − δu(t))          // δu = 0 sauf en `scroll`
+//     out[i] = fxScale( P(v_i), (L * a_i(t)) / 255 )
+//
+// ce qui donne son sens à `depth` (0..100) : `low = depth * 255 / 100` est
+// la luminosité MINIMALE de `pulse` / `incandescence`, et la profondeur de
+// la TRAÎNE de `scroll`.
+//
+// ── Ce que la refonte a supprimé ────────────────────────────────────
+//   * `fxHeat[90]` : la table de chaleur de l'ancien `fire` (Fire2012),
+//     PARTAGÉE entre canaux (deux canaux en feu se marchaient dessus et le
+//     champ évoluait N fois plus vite) ;
+//   * `CRGBPalette16` (48 o de SRAM) : les arrêts de la palette « feu »
+//     sont désormais lus directement en PROGMEM ;
+//   * `fxRng` : plus de générateur à état — l'incandescence tire sa phase,
+//     son amplitude et son scintillement d'un HASH DÉTERMINISTE de
+//     (index de LED, numéro de canal) : 0 octet de table, et chaque LED a
+//     sa propre vie (jamais deux LEDs en phase).
+//
+// Bilan SRAM : −90 (fxHeat) −48 (palette) −12 (fxRng) +12 (ChannelConfig
+// passe de 11 à 13 o/canal) ≈ −138 o. Aucun état d'animation n'est
+// partagé entre canaux : `fxPhase[c]` est PAR CANAL, `fxFrame` n'est
+// qu'une base de temps en lecture seule.
 //
 // Chaque canal reçoit sa TRANCHE : `out = leds + offset`, `n = leds du
 // canal` (offset = somme des leds des canaux précédents). Les fonctions
@@ -18,86 +41,42 @@
 #include <FastLED.h>
 #include "state.h"
 
-// ── Palette du feu ─────────────────────────────────────────────────
-// 16 entrées interpolées (noir → rouge sombre → orange → jaune → blanc).
-// `DEFINE_GRADIENT_PALETTE` place les arrêts en PROGMEM ; l'objet
-// CRGBPalette16 qui en découle occupe 48 o de SRAM (partagé par tous les
-// canaux, il n'est instancié qu'une fois).
-DEFINE_GRADIENT_PALETTE(codi6_fire_gp) {
-  0,     0,   0,   0,    // noir
-  32,   40,   0,   0,    // braise sombre
-  64,   90,   0,   0,    // rouge
-  96,  150,  10,   0,    // rouge vif
-  128, 200,  40,   0,    // orange-rouge
-  160, 230,  90,   0,    // orange
-  192, 245, 150,  20,    // orange clair
-  224, 255, 210,  90,    // jaune
-  255, 255, 255, 200     // blanc chaud
-};
-const CRGBPalette16 codi6_fire_palette(codi6_fire_gp);
-
-// ── État d'animation ───────────────────────────────────────────────
-// UNE seule table de chaleur, indexée par la position DANS LE CANAL
-// (0..n-1, n <= MAX_LEDS_PER_CHANNEL) — PAS par la position absolue dans
-// le tampon partagé : les tranches des canaux sont disjointes dans
-// `leds[]` et le rendu est séquentiel (un canal à la fois). Elle est donc
-// dimensionnée par la borne d'UN canal (90 o) au lieu du quota total
-// (192 o). Mesuré au premier build réel : 192 o de table + 576 o de `leds`
-// + 157 o de `Serial` + 96 o de tampon de ligne + ~220 o de tables
-// virtuelles FastLED dépassaient le budget de 1 600 o de RAM globale.
-static uint8_t fxHeat[MAX_LEDS_PER_CHANNEL];
-// phase d'animation 16 bits, par canal (rainbow / breathe / chase).
+// ── État d'animation : PAR CANAL, aucune table partagée ────────────
+// Phase 16 bits par canal (12 o) — l'incrément par trame est un uint16_t
+// (64..1024 pour `scroll`, 16..128 pour `pulse`/`incandescence`).
 static uint16_t fxPhase[MAX_CHANNELS];
-// graine du générateur pseudo-aléatoire local (feu) — jamais 0,
-// amorcée par effectsResetAll() (aucune liste d'initialisation : le
-// tableau suit MAX_CHANNELS, qui est paramétrable à la compilation).
-static uint16_t fxRng[MAX_CHANNELS];
+// Base de temps GLOBALE en lecture seule (scintillement ~12 Hz à 25 i/s).
+// Aucun canal ne la modifie : elle ne couple donc rien.
+static uint8_t fxFrame = 0;
 
-// Longueur de la traîne du chenillard (LEDs).
-#define CODI6_CHASE_TAIL 6
-
-// ── Générateur pseudo-aléatoire local (xorshift16, 0 division) ─────
-static inline uint16_t fxNext(uint8_t ch) {
-  uint16_t x = fxRng[ch];
-  if (x == 0) {
-    x = 0xACE1;
-  }
-  x ^= (uint16_t)(x << 7);
-  x ^= (uint16_t)(x >> 9);
-  x ^= (uint16_t)(x << 8);
-  fxRng[ch] = x;
-  return x;
-}
-
-// Nombre pseudo-aléatoire dans [0, bound[ (bound > 0).
-static inline uint8_t fxRandom(uint8_t ch, uint8_t bound) {
-  if (bound == 0) {
-    return 0;
-  }
-  return (uint8_t)(fxNext(ch) % bound);
-}
-
-// ── Remise à zéro de l'état d'animation ────────────────────────────
-// `offset`/`n` = tranche du canal dans `leds[]` ; la table de chaleur est
-// locale au canal (indexée 0..n-1) → on efface fxHeat[0..n[.
-void effectsResetSlice(uint16_t offset, uint8_t n) {
-  (void)offset;   // conservé pour la signature : la table est par canal
-  for (uint8_t i = 0; i < n && i < MAX_LEDS_PER_CHANNEL; i++) {
-    fxHeat[i] = 0;
-  }
-}
-
+// Remise à zéro de l'état d'animation (au démarrage). Il n'y a PLUS de
+// table partagée à effacer : l'ancien `effectsResetSlice()` (qui effaçait
+// les premières cellules des AUTRES canaux en feu) a disparu avec `fxHeat`.
 void effectsResetAll() {
-  uint16_t offsets[MAX_CHANNELS];
-  stateComputeOffsets(offsets);
   for (uint8_t c = 0; c < MAX_CHANNELS; c++) {
-    effectsResetSlice(offsets[c], channels[c].leds);
     fxPhase[c] = 0;
-    if (fxRng[c] == 0) {
-      // graines distinctes par canal (xorshift16 : jamais 0)
-      fxRng[c] = (uint16_t)(0xACE1 + (uint16_t)c * 0x1F3D);
-    }
   }
+  fxFrame = 0;
+}
+
+// Avance la base de temps (appelée une fois par trame par renderAndShow).
+void effectsTick() {
+  fxFrame++;
+}
+
+// ── Arrêts de la palette « feu » : en PROGMEM (0 octet de SRAM) ────
+// 5 arrêts : noir → braise → rouge → orange → jaune-blanc. L'ancien
+// `DEFINE_GRADIENT_PALETTE` coûtait 48 o de SRAM (CRGBPalette16).
+static const uint8_t CODI6_FIRE_STOPS[5][3] PROGMEM = {
+  {   0,   0,   0 },   // 0.00  noir
+  { 110,   0,   0 },   // 0.25  braise
+  { 220,  40,   0 },   // 0.50  rouge-orange
+  { 255, 150,  20 },   // 0.75  orange clair
+  { 255, 250, 180 }    // 1.00  jaune-blanc
+};
+
+static inline uint8_t fxStop(uint8_t row, uint8_t col) {
+  return pgm_read_byte(&CODI6_FIRE_STOPS[row][col]);
 }
 
 // ── Helpers de couleur ─────────────────────────────────────────────
@@ -105,174 +84,163 @@ static inline CRGB fxColor(const uint8_t *rgb) {
   return CRGB(rgb[0], rgb[1], rgb[2]);
 }
 
-// Applique la luminosité (0..255) sans jamais éteindre complètement aux
+// Applique une échelle 0..255 sans jamais éteindre complètement aux
 // faibles valeurs (nscale8_video conserve un rendu visible).
 static inline CRGB fxScale(CRGB c, uint8_t level) {
   c.nscale8_video(level);
   return c;
 }
 
-// ── Effets ─────────────────────────────────────────────────────────
-
-// `static` : couleur unie.
-static void fxSolid(const ChannelConfig *cfg, CRGB *out, uint8_t n,
-                    uint8_t level) {
-  CRGB c = fxScale(fxColor(cfg->color), level);
-  for (uint8_t i = 0; i < n; i++) {
-    out[i] = c;
-  }
-}
-
-// `rainbow` : arc-en-ciel réparti sur la bande, qui défile.
-static void fxRainbow(const ChannelConfig *cfg, uint8_t ch, CRGB *out,
-                      uint8_t n, uint8_t level) {
-  const uint8_t inc = (uint8_t)(1 + (cfg->speed >> 2));
-  fxPhase[ch] = (uint16_t)(fxPhase[ch] + inc);
-  const uint8_t base = (uint8_t)(fxPhase[ch] >> 5);
-  const uint8_t span = (n > 1) ? (uint8_t)(255 / (n - 1)) : 0;
-  for (uint8_t i = 0; i < n; i++) {
-    uint8_t idx = (cfg->direction == DIR_REV) ? (uint8_t)(n - 1 - i) : i;
-    uint8_t hue = (uint8_t)(base + (uint8_t)(idx * span));
-    out[i] = fxScale(CHSV(hue, 255, 255), level);
-  }
-}
-
-// `breathe` : respiration sinusoïdale sur la couleur du canal.
-static void fxBreathe(const ChannelConfig *cfg, uint8_t ch, CRGB *out,
-                      uint8_t n, uint8_t level) {
-  const uint8_t inc = (uint8_t)(1 + (cfg->speed >> 3));
-  fxPhase[ch] = (uint16_t)(fxPhase[ch] + inc);
-  // sin8 : 0..255 sur un tour complet (256 pas).
-  const uint8_t wave = sin8((uint8_t)(fxPhase[ch] >> 3));
-  const uint8_t scaled = (uint8_t)(((uint16_t)wave * level) / 255);
-  CRGB c = fxColor(cfg->color);
-  c.nscale8_video(scaled);
-  for (uint8_t i = 0; i < n; i++) {
-    out[i] = c;
-  }
-}
-
-// `chase` : chenillard avec traîne (direction fwd/rev).
-static void fxChase(const ChannelConfig *cfg, uint8_t ch, CRGB *out,
-                    uint8_t n, uint8_t level) {
-  const uint8_t inc = (uint8_t)(1 + (cfg->speed >> 2));
-  fxPhase[ch] = (uint16_t)(fxPhase[ch] + inc);
-  const uint8_t head = (uint8_t)((fxPhase[ch] >> 8) % n);
-  const uint8_t tail = (CODI6_CHASE_TAIL < n) ? CODI6_CHASE_TAIL : n;
-  const CRGB head_col = fxColor(cfg->color);
-  const CRGB tail_col = fxColor(cfg->color2);
-
-  for (uint8_t i = 0; i < n; i++) {
-    uint8_t d;
-    if (cfg->direction == DIR_REV) {
-      d = (uint8_t)((i + n - head) % n);
-    } else {
-      d = (uint8_t)((head + n - i) % n);
+// ── PALETTES : P(u) → CRGB, u ∈ 0..255 (0 = début, 255 = fin) ──────
+static CRGB fxPalette(const ChannelConfig *cfg, uint8_t u) {
+  switch (cfg->palette) {
+    case PAL_DEUX:
+      // coupure franche à u = 0.5
+      return (u < 128) ? fxColor(cfg->color) : fxColor(cfg->color2);
+    case PAL_DEGRADE:
+      return blend(fxColor(cfg->color), fxColor(cfg->color2), u);
+    case PAL_ARCENCIEL:
+      // la teinte de départ est le canal rouge de `color`
+      return CHSV((uint8_t)(cfg->color[0] + u), 255, 255);
+    case PAL_FEU: {
+      // interpolation linéaire entre deux arrêts PROGMEM (4 segments)
+      const uint8_t seg = (uint8_t)(u >> 6);            // 0..3
+      const uint8_t frac = (uint8_t)((u & 0x3F) << 2);  // 0..252 ≈ 0..1
+      const uint8_t red = lerp8by8(fxStop(seg, 0), fxStop(seg + 1, 0), frac);
+      const uint8_t green = lerp8by8(fxStop(seg, 1), fxStop(seg + 1, 1), frac);
+      const uint8_t blue = lerp8by8(fxStop(seg, 2), fxStop(seg + 1, 2), frac);
+      return CRGB(red, green, blue);
     }
-    if (d < tail) {
-      // 0 à la tête → 255 au bout de la traîne (dégradé vers color2).
-      uint8_t fade = (uint8_t)((uint16_t)d * 255 / tail);
-      CRGB c = blend(head_col, tail_col, fade);
-      // Extinction progressive le long de la traîne.
-      uint8_t att = (uint8_t)(255 - (uint16_t)d * 200 / tail);
-      c.nscale8_video(att);
-      out[i] = fxScale(c, level);
-    } else {
-      out[i] = CRGB::Black;
-    }
+    case PAL_UNI:
+    default:
+      return fxColor(cfg->color);
   }
 }
 
-// `fire` : champ de chaleur (Fire2012 compressé, 0 table de 73 entiers).
-// La table de chaleur est PARTAGÉE entre les canaux mais indexée par la
-// position DANS LE CANAL (0..n-1) : le rendu est séquentiel, chaque canal
-// repart de sa propre base de feu.
-//
-//   1. refroidissement : chaque cellule perd une quantité aléatoire ;
-//   2. diffusion : la chaleur remonte d'une cellule ;
-//   3. ignition : quelques étincelles à la base ;
-//   4. rendu : heat → palette 16 couleurs.
-static void fxFire(const ChannelConfig *cfg, uint8_t ch, CRGB *out,
-                   uint16_t offset, uint8_t n, uint8_t level) {
-  (void)offset;                 // la table de chaleur est locale au canal
-  if (n > MAX_LEDS_PER_CHANNEL) {
-    n = MAX_LEDS_PER_CHANNEL;   // borne dure : aucun débordement possible
-  }
-  uint8_t *heat = fxHeat;
+// ── Hash déterministe (index, canal, sel) → 0..255 ─────────────────
+// C'est CE qui remplace la table de chaleur : chaque LED tire de ce hash
+// sa phase, son amplitude et sa phase de scintillement. Déterministe
+// (deux trames ne « sautent » pas), sans état, sans table, sans division.
+static inline uint8_t fxHash(uint8_t i, uint8_t ch, uint8_t salt) {
+  uint16_t h = (uint16_t)((uint16_t)i * 0x9E37u)
+             ^ (uint16_t)((uint16_t)ch * 0x1F3Du)
+             ^ (uint16_t)((uint16_t)salt * 0x7B1Fu);
+  h = (uint16_t)(h + ((uint16_t)i << 5));
+  h ^= (uint16_t)(h >> 7);
+  h = (uint16_t)(h * 0x2545u);
+  h ^= (uint16_t)(h >> 9);
+  return (uint8_t)(h & 0xFFu);
+}
 
-  if (n < 2) {
-    // Une seule LED : pas de diffusion possible, on rend une braise.
-    uint8_t h = (uint8_t)(120 + fxRandom(ch, 100));
-    out[0] = fxScale(ColorFromPalette(codi6_fire_palette, h), level);
-    return;
+// ── Incréments de phase par trame (calibrés, sans division) ────────
+// `scroll` défile vite (64..1024), `pulse`/`incandescence` respirent
+// lentement (16..128).
+static inline uint16_t fxIncrement(const ChannelConfig *cfg) {
+  if (cfg->anim == ANIM_SCROLL) {
+    return (uint16_t)(64 + ((uint16_t)cfg->speed * 960) / 100);
   }
-
-  // Refroidissement : 60 (vitesse 0) → 20 (vitesse 100).
-  const uint8_t cooling = (uint8_t)(60 - ((uint16_t)cfg->speed * 40) / 100);
-  // Étincelles : 45 (vitesse 0) → 100 (vitesse 100).
-  const uint8_t sparks = (uint8_t)(45 + ((uint16_t)cfg->speed * 55) / 100);
-
-  // 1. refroidissement
-  for (uint8_t i = 0; i < n; i++) {
-    uint8_t delta = fxRandom(ch, cooling);
-    uint8_t h = heat[i];
-    heat[i] = (h > delta) ? (uint8_t)(h - delta) : 0;
-  }
-
-  // 2. diffusion vers le haut (i dépend de i-1 et i-2)
-  for (uint8_t i = (uint8_t)(n - 1); i >= 2; i--) {
-    uint16_t sum = (uint16_t)heat[i - 1] + (uint16_t)heat[i - 2]
-                 + (uint16_t)heat[i - 2];
-    heat[i] = (uint8_t)(sum / 3);
-  }
-  heat[1] = heat[0];
-
-  // 3. ignition à la base
-  if (fxRandom(ch, 255) < sparks) {
-    uint8_t base = (uint8_t)(n / 2);
-    uint8_t pos = fxRandom(ch, base ? base : 1);
-    heat[pos] = (uint8_t)(160 + fxRandom(ch, 96));
-  }
-
-  // 4. rendu (direction rev = miroir)
-  for (uint8_t i = 0; i < n; i++) {
-    uint8_t src = (cfg->direction == DIR_REV) ? (uint8_t)(n - 1 - i) : i;
-    out[i] = fxScale(ColorFromPalette(codi6_fire_palette, heat[src]), level);
-  }
+  return (uint16_t)(16 + ((uint16_t)cfg->speed * 112) / 100);
 }
 
 // ── Point d'entrée : rendu d'un canal dans SA tranche ──────────────
 // `out` = leds + offset, `offset` = position absolue dans le tampon
-// partagé, `n` = nombre de LEDs déclarées par ce canal.
+// partagé (non utilisée : aucune table n'est indexée par l'offset),
+// `n` = nombre de LEDs déclarées par ce canal.
 void effectRender(uint8_t ch, CRGB *out, uint16_t offset, uint8_t n) {
+  (void)offset;
   const ChannelConfig *cfg = &channels[ch];
   if (n == 0) {
     return;  // canal non piloté : on ne touche pas à la tranche
   }
-  const uint8_t level = (uint8_t)(((uint16_t)cfg->brightness * 255) / 100);
 
-  switch (cfg->mode) {
-    case MODE_OFF:
-      for (uint8_t i = 0; i < n; i++) {
-        out[i] = CRGB::Black;
+  // L = luminosité du canal (0..255), low = plancher de `depth` (0..255).
+  const uint8_t L = (uint8_t)(((uint16_t)cfg->brightness * 255) / 100);
+  const uint8_t low = (uint8_t)(((uint16_t)cfg->depth * 255) / 100);
+
+  // ── Éteint : noir franc ──────────────────────────────────────────
+  if (cfg->anim == ANIM_OFF) {
+    for (uint8_t i = 0; i < n; i++) {
+      out[i] = CRGB::Black;
+    }
+    return;
+  }
+
+  // Pas de LED unique : u_i = i/(n-1) n'a de sens qu'à partir de 2.
+  const uint8_t span = (n > 1) ? (uint8_t)(255 / (n - 1)) : 0;
+
+  // ── Fixe : la palette déployée sur la bande, sans temps ──────────
+  if (cfg->anim == ANIM_STATIC) {
+    for (uint8_t i = 0; i < n; i++) {
+      const uint8_t u = (uint8_t)(i * span);
+      out[i] = fxScale(fxPalette(cfg, u), L);
+    }
+    return;
+  }
+
+  // ── Animations temporelles : la phase avance d'un pas par trame ───
+  fxPhase[ch] = (uint16_t)(fxPhase[ch] + fxIncrement(cfg));
+  // t = base de temps 8 bits : chaque pas d'incrément avance t de 1/16.
+  const uint8_t t = (uint8_t)(fxPhase[ch] >> 4);
+
+  // δu(t) : décalage de palette. Seul `scroll` en a un.
+  uint8_t du = 0;
+  if (cfg->anim == ANIM_SCROLL) {
+    if (cfg->direction == DIR_REV) {
+      du = (uint8_t)(0 - t);            // u + t : défilement inverse
+    } else if (cfg->direction == DIR_BOUNCE) {
+      // Aller-retour par COMPLÉMENT À 1 de la phase (aucune division) :
+      // la seconde moitié du cycle rejoue la phase à l'envers
+      // (t = 0..127 → 0..127 ; t = 128..255 → 127..0), puis ×2 pour
+      // couvrir toute la palette.
+      du = (uint8_t)((uint8_t)((t & 0x80) ? (uint8_t)(~t) : t) << 1);
+    } else {
+      du = t;                           // u − t : défilement avant
+    }
+  }
+
+  for (uint8_t i = 0; i < n; i++) {
+    const uint8_t u = (uint8_t)(i * span);
+    const uint8_t v = (uint8_t)(u - du);   // wrap01 (débordement uint8)
+    uint8_t a = 255;                       // amplitude 0..255
+
+    switch (cfg->anim) {
+      case ANIM_PULSE: {
+        // Sinusoïde sur toute la bande (toutes les LEDs ensemble),
+        // plancher = `low` : la bande ne s'éteint jamais complètement.
+        const uint8_t wave = sin8(t);
+        a = lerp8by8(low, 255, wave);
+        break;
       }
-      break;
-    case MODE_STATIC:
-      fxSolid(cfg, out, n, level);
-      break;
-    case MODE_RAINBOW:
-      fxRainbow(cfg, ch, out, n, level);
-      break;
-    case MODE_BREATHE:
-      fxBreathe(cfg, ch, out, n, level);
-      break;
-    case MODE_CHASE:
-      fxChase(cfg, ch, out, n, level);
-      break;
-    case MODE_FIRE:
-    default:
-      fxFire(cfg, ch, out, offset, n, level);
-      break;
+      case ANIM_INCANDESCENCE: {
+        // L'effet des barrettes de RAM : par LED, DEUX ondes sinusoïdales
+        // désynchronisées (phases et vitesses distinctes, tirées du hash)
+        // + un scintillement ~12 Hz (sin8 d'une phase qui avance d'un
+        // demi-cycle par trame à 25 i/s). Jamais deux LEDs en phase,
+        // jamais toute la bande noire : l'amplitude est bornée par `low`.
+        const uint8_t h1 = fxHash(i, ch, 0x11);
+        const uint8_t h2 = fxHash(i, ch, 0x53);
+        const uint8_t h3 = fxHash(i, ch, 0x9B);
+        const uint8_t w1 = sin8((uint8_t)(t + h1));
+        const uint8_t w2 = sin8((uint8_t)((uint8_t)(t << 1) + h2));
+        uint8_t m = (uint8_t)(((uint16_t)w1 + (uint16_t)w2) >> 1);
+        const uint8_t flicker = sin8((uint8_t)((uint8_t)(fxFrame << 7) + h3));
+        // m reste le moteur (80 %), le scintillement ajoute 20 %.
+        m = (uint8_t)(scale8(m, 204) + scale8(flicker, 51));
+        a = lerp8by8(low, 255, m);
+        break;
+      }
+      case ANIM_SCROLL:
+      default: {
+        // Traîne : l'amplitude décroît de la tête (v = 0) vers la queue
+        // (v = 255). depth = 0 → pas de traîne (255 partout), depth = 100
+        // → la queue s'éteint complètement.
+        a = (uint8_t)(255 - (uint8_t)(((uint16_t)low * v) >> 8));
+        break;
+      }
+    }
+
+    const uint8_t level = (uint8_t)scale8(L, a);   // (L * a) / 255
+    out[i] = fxScale(fxPalette(cfg, v), level);
   }
 }
 

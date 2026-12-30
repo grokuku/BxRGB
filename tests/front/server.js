@@ -157,11 +157,12 @@ function mockCycle(effect, params, speed) {
 }
 
 /** Section `codi6` par défaut — miroir de ballistix/config.py:DEFAULT_CONFIG.
-   4 connecteurs câblés (18 LED chacun) + 2 libres (0 LED), quota 192. */
+   4 connecteurs câblés (18 LED chacun) + 2 libres (0 LED), quota 192.
+   Modèle d'effet « PALETTE × ANIMATION » (firmware 2.0.0). */
 function codi6DefaultSection() {
-  const effect = (mode) => ({
-    mode: mode, color: [255, 80, 0], color2: [255, 0, 0],
-    speed: 50, brightness: 60, direction: 'fwd',
+  const effect = (anim) => ({
+    anim: anim, palette: 'uni', colors: [[255, 80, 0], [255, 0, 0]],
+    speed: 50, brightness: 60, direction: 'fwd', depth: 30,
   });
   const labels = ['Ventilo 1', 'Ventilo 2', 'Ventilo 3',
     'Façade Lian Li Lancool II', 'Connecteur 5 (non câblé)',
@@ -170,7 +171,7 @@ function codi6DefaultSection() {
   const channels = labels.map((label, i) => ({
     id: i + 1, label: label, pin: pins[i], wired: i < 4,
     leds: i < 4 ? 18 : 0,
-    effect: effect(i < 4 ? 'fire' : 'off'),
+    effect: effect(i < 4 ? 'incandescence' : 'off'),
   }));
   return {
     enabled: true, port: null, baudrate: 115200,
@@ -179,6 +180,16 @@ function codi6DefaultSection() {
     channels: channels,
   };
 }
+
+/** Migration des anciens effets monolithiques → [anim, palette]. */
+const CODI6_LEGACY_EFFECTS_MOCK = {
+  off: ['off', 'uni'],
+  static: ['static', 'uni'],
+  rainbow: ['scroll', 'arcenciel'],
+  breathe: ['pulse', 'uni'],
+  chase: ['scroll', 'deux'],
+  fire: ['incandescence', 'uni'],
+};
 
 /** Normalisation minimale (miroir de config.normalize_codi6). */
 function normalizeCodi6Mock(section) {
@@ -193,10 +204,42 @@ function normalizeCodi6Mock(section) {
     const id = parseInt(ch.id, 10) || (i + 1);
     if (id >= 1 && id <= 6 && !incoming[id]) incoming[id] = ch;
   });
-  const modes = ['off', 'static', 'rainbow', 'breathe', 'chase', 'fire'];
+  const anims = ['off', 'static', 'pulse', 'incandescence', 'scroll'];
+  const palettes = ['uni', 'deux', 'degrade', 'arcenciel', 'feu'];
   const clamp = (v, lo, hi, d) => {
     const n = parseInt(v, 10);
     return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : d;
+  };
+  const triplet = (v, fb) => [0, 1, 2].map((i) =>
+    clamp(Array.isArray(v) ? v[i] : fb[i], 0, 255, fb[i]));
+  const normalizeEffect = (eff) => {
+    const src2 = (eff && typeof eff === 'object') ? eff : {};
+    let anim = src2.anim;
+    let palette = src2.palette;
+    if (anims.indexOf(anim) === -1) {
+      const legacy = CODI6_LEGACY_EFFECTS_MOCK[src2.mode];
+      if (legacy) {
+        anim = legacy[0];
+        if (palettes.indexOf(palette) === -1) palette = legacy[1];
+      } else {
+        anim = 'off';
+      }
+    }
+    if (palettes.indexOf(palette) === -1) palette = 'uni';
+    const colors = (Array.isArray(src2.colors) && src2.colors.length)
+      ? [triplet(src2.colors[0], [255, 80, 0]),
+        triplet(src2.colors[1] || src2.colors[0], [255, 0, 0])]
+      : [triplet(src2.color, [255, 80, 0]), triplet(src2.color2, [255, 0, 0])];
+    return {
+      anim: anim,
+      palette: palette,
+      colors: colors,
+      speed: clamp(src2.speed, 0, 100, 50),
+      brightness: clamp(src2.brightness, 0, 100, 60),
+      direction: ['fwd', 'rev', 'bounce'].indexOf(src2.direction) !== -1
+        ? src2.direction : 'fwd',
+      depth: clamp(src2.depth, 0, 100, 30),
+    };
   };
   let remaining = quota;
   const channels = [];
@@ -214,14 +257,7 @@ function normalizeCodi6Mock(section) {
       pin: wired ? (entry.pin === undefined ? fb.pin : entry.pin) : null,
       wired: wired,
       leds: leds,
-      effect: {
-        mode: modes.indexOf(eff.mode) !== -1 ? eff.mode : 'off',
-        color: Array.isArray(eff.color) ? eff.color.slice(0, 3) : [255, 80, 0],
-        color2: Array.isArray(eff.color2) ? eff.color2.slice(0, 3) : [255, 0, 0],
-        speed: clamp(eff.speed, 0, 100, 50),
-        brightness: clamp(eff.brightness, 0, 100, 60),
-        direction: eff.direction === 'rev' ? 'rev' : 'fwd',
-      },
+      effect: normalizeEffect(eff),
     });
   }
   return {
@@ -419,6 +455,8 @@ function freshState() {
     auraIdentify: [],
     codi6Flashes: [],
     codi6FlashFails: false,
+    codi6PushFails: false,
+    codi6McuMismatch: false,
     themesParam: '3',
     animParam: null,
     tzParam: null,
@@ -831,8 +869,25 @@ async function handleApi(req, res, u) {
       detected: true,
       port: '/dev/ttyUSB0',
       connected: true,
-      firmware: '1.0.0',
+      firmware: '2.0.0',
+      legacy_firmware: false,
+      firmware_note: null,
       channels: S.codi6.channels,
+      // Readback STATE : le mock simule un boîtier conforme à la mémoire —
+      // sauf en mode `?codi6=mismatch` où les ventilos 1-3 sont restés noirs.
+      mcu_channels: S.codi6.channels.map((c) => ({
+        id: c.id,
+        leds: c.leds,
+        anim: (S.codi6McuMismatch && c.id <= 3) ? 'off' : c.effect.anim,
+        palette: c.effect.palette,
+        colors: c.effect.colors,
+        speed: c.effect.speed,
+        brightness: c.effect.brightness,
+        direction: c.effect.direction,
+        depth: c.effect.depth,
+      })),
+      mcu_mismatch: S.codi6McuMismatch ? [1, 2, 3] : [],
+      mcu_checked_at: Date.now() / 1000,
       error: null,
     });
   }
@@ -872,7 +927,7 @@ async function handleApi(req, res, u) {
   }
   if (p === '/api/codi6/firmware/info' && req.method === 'GET') {
     return json(res, 200, {
-      version: '1.0.0',
+      version: '2.0.0',
       sha256: 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90',
       built_at: '2026-01-02T03:04:05Z',
       built: true,
@@ -883,7 +938,7 @@ async function handleApi(req, res, u) {
       max_total_leds: 192,
       max_leds_per_channel: 90,
       memory_model: 'shared_quota',
-      protocol_version: '1.0.0',
+      protocol_version: '2.0.0',
       board_pins: { ch1: 6, ch2: 5, ch3: 3, ch4: 9, ch5: 10, ch6: 11 },
       path: '/app/firmware/codi6/codi6.info.json',
       hex_present: true,
@@ -905,14 +960,30 @@ async function handleApi(req, res, u) {
                'avrdude: stk500_recv(): programmer is not responding',
       });
     }
+    if (S.codi6PushFails) {
+      // Flash réussi, port rouvert, MCU vivant — mais la poussée de l'état
+      // post-flash est refusée : le daemon doit renvoyer ok=false et
+      // reconnect.error doit être affiché (pas de « ré-appliqué » mensonger).
+      const pushErr = 'CH 1 ANIM scroll → ERR BAD_VALUE';
+      return json(res, 200, {
+        ok: false, flashed: true, implemented: true, busy: false,
+        port: '/dev/ttyUSB0', hex: '/app/firmware/codi6/build/codi6.ino.hex',
+        duration_s: 4.1, returncode: 0,
+        message: "Firmware installé, mais l'état n'a pas pu être ré-appliqué : " + pushErr,
+        error: 'firmware flashé mais état non ré-appliqué : ' + pushErr,
+        reconnect: { ok: true, connected: true, port: '/dev/ttyUSB0',
+                     firmware: '2.0.0', applied: false, error: pushErr,
+                     sent: ['GLOBAL FPS 25'], errors: [pushErr] },
+      });
+    }
     return json(res, 200, {
       ok: true, flashed: true, implemented: true, busy: false,
       port: '/dev/ttyUSB0', hex: '/app/firmware/codi6/build/codi6.ino.hex',
       duration_s: 4.5, returncode: 0,
-      message: 'Firmware 1.0.0 installé (12345 octets) en 4.5 s',
+      message: 'Firmware 2.0.0 installé (12345 octets) en 4.5 s',
       error: null,
       reconnect: { ok: true, connected: true, port: '/dev/ttyUSB0',
-                   firmware: '1.0.0', error: null },
+                   firmware: '2.0.0', error: null },
     });
   }
 
@@ -1084,8 +1155,14 @@ function serveStatic(req, res, u) {
     const tzParam = u.searchParams.get('tz');
     if (tzParam) S.tzParam = tzParam;
     // Mémorise ?codi6=flashfail : simule un échec avrdude au flash.
+    // ?codi6=pushfail : flash OK mais poussée de l'état post-flash en échec
+    // (le port est rouvert, le MCU répond — c'est la poussée qui est refusée).
     const codi6Param = u.searchParams.get('codi6');
-    if (codi6Param) S.codi6FlashFails = codi6Param === 'flashfail';
+    if (codi6Param) {
+      S.codi6FlashFails = codi6Param === 'flashfail';
+      S.codi6PushFails = codi6Param === 'pushfail';
+      S.codi6McuMismatch = codi6Param === 'mismatch';
+    }
     let html = fs.readFileSync(file, 'utf8');
     html = html.replace('</head>',
       '<script src="/__test.js"></script></head>');

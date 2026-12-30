@@ -872,8 +872,12 @@ class SMBusManager:
         #    fond (aucun readback côté MCU, l'état mémoire est déjà aligné
         #    par codi6_apply_state). Non bloquant : un restore ne doit pas
         #    attendre un device absent.
+        #    force=True : un restore est une RESYNCHRONISATION — le MCU a pu
+        #    redémarrer (EEPROM invalide ⇒ tous les canaux « off ») et le diff
+        #    contre l'état mémoire serait vide, donc rien ne serait envoyé.
         try:
-            codi6_apply_state(ref.get("codi6") or {}, non_blocking=True)
+            codi6_apply_state(ref.get("codi6") or {}, non_blocking=True,
+                              force=True)
         except Exception as e:  # pragma: no cover - jamais attendu
             print(f"⚠ Restauration CODI6 partielle : {e}")
 
@@ -1986,6 +1990,10 @@ async def codi6_status_endpoint():
     jamais être connecté sans preuve. ``probe=True`` relance un ``PING``
     quand le lien est ouvert mais périmé (borné par ``ACK_TIMEOUT``, hors
     de la boucle asyncio).
+
+    Depuis le firmware 2.0.0 le MCU **relit** son état (``STATE``) : le
+    payload porte aussi ``mcu_channels`` (dernier état réel lu),
+    ``mcu_mismatch`` (canaux divergents) et ``legacy_firmware``.
     """
     return await asyncio.to_thread(codi6_status, True)
 
@@ -2005,26 +2013,55 @@ async def codi6_apply_endpoint(body: dict = {}):
     """Applique en TEMPS RÉEL un patch de réglages (aucun fichier écrit).
 
     Body (toutes les clés sont optionnelles) :
-        {"channels": [{"id": 1, "effect": {"mode": "chase"}}],
+        {"channels": [{"id": 1, "effect": {"anim": "scroll",
+                                           "palette": "arcenciel"}}],
          "device": {"fps": 25},
-         "fps": 25}
+         "fps": 25,
+         "force": true}
 
     Les canaux sont fusionnés par ``id`` (un patch partiel ne perd rien) et
     seules les lignes dont la valeur DIFFÈRE de l'état mémoire sont envoyées
     au boîtier. La persistance reste POST /api/save.
+
+    ``"force": true`` réémet TOUTES les lignes de l'état (comme
+    POST /api/codi6/resync) : c'est le seul moyen de rallumer le boîtier
+    après un reset du MCU (le diff, lui, serait vide donc rien ne partirait).
     """
     body = body or {}
     device = dict(body.get("device") or {}) if isinstance(body.get("device"), dict) else {}
     if "fps" in body and "fps" not in device:
         device["fps"] = body["fps"]
     channels = body.get("channels")
+    force = bool(body.get("force"))
     result = await asyncio.to_thread(
         codi6_update_settings,
         channels=channels if isinstance(channels, list) else None,
         device=device or None,
-        push=True,
+        push=not force,
     )
+    if force:
+        result["push"] = await asyncio.to_thread(
+            codi6_apply_state, result["settings"], False, True)
     return {"status": "ok", **result}
+
+
+@app.post("/api/codi6/resync")
+async def codi6_resync_endpoint():
+    """Re-pousse l'ÉTAT COMPLET vers le boîtier (``force=True``).
+
+    Contrairement à POST /api/codi6/apply (diff contre l'état mémoire), cette
+    route régénère TOUTES les lignes de commande — canaux compris — et les
+    envoie au MCU. C'est la seule voie par l'API pour rallumer un boîtier
+    après un reset (ouverture du port série → DTR → le firmware repart de
+    l'EEPROM ; vierge après un flash ⇒ tous les canaux ``off``), ou après un
+    ``SAVE`` refusé. L'état mémoire n'est pas modifié.
+
+    Réponse : ``{"status", "ok", "sent", "errors", "queued", "async",
+    "unchanged", "nothing_to_push", "settings"}``.
+    """
+    result = await asyncio.to_thread(
+        codi6_apply_state, codi6_get_settings(), False, True)
+    return {"status": "ok", **result, "settings": codi6_get_settings()}
 
 
 @app.post("/api/codi6/channels")
@@ -2184,8 +2221,16 @@ async def codi6_firmware_flash_endpoint(body: dict = None):
             message += f" ({size} octets)"
         message += f" en {result.get('duration_s', duration)} s"
     elif result.get("flashed"):
-        message = ("Firmware installé, mais le boîtier n'a pas répondu "
-                   "après le flash")
+        reconnect = result.get("reconnect") if isinstance(
+            result.get("reconnect"), dict) else {}
+        if reconnect.get("ok") and reconnect.get("error"):
+            # Port rouvert et MCU vivant, mais la poussée de l'état a échoué :
+            # on le dit (l'UI affiche cette erreur au lieu d'un « ré-appliqué »).
+            message = ("Firmware installé, mais l'état n'a pas pu être "
+                       "ré-appliqué : " + str(reconnect.get("error")))
+        else:
+            message = ("Firmware installé, mais le boîtier n'a pas répondu "
+                       "après le flash")
     else:
         message = "Flash impossible : " + str(result.get("error")
                                                or "échec avrdude")
